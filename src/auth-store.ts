@@ -34,11 +34,20 @@ function serialize(value: unknown): string {
 }
 
 function deserialize<T>(value: string): T {
-  return JSON.parse(value, BufferJSON.reviver) as T;
+  return JSON.parse(
+    value,
+    BufferJSON.reviver
+  ) as T;
 }
 
-async function saveInBatches(records: WriteRecord[]): Promise<void> {
-  for (let i = 0; i < records.length; i += BATCH_SIZE) {
+async function saveInBatches(
+  records: WriteRecord[]
+): Promise<void> {
+  for (
+    let i = 0;
+    i < records.length;
+    i += BATCH_SIZE
+  ) {
     await workerApi("auth_write", {
       records: records.slice(i, i + BATCH_SIZE)
     });
@@ -50,27 +59,52 @@ export async function createAuthState(): Promise<{
   saveCreds: () => Promise<void>;
   flushAuthWrites: () => Promise<void>;
 }> {
-  const snapshot = await workerApi<Snapshot>("auth_snapshot");
+  // Load the encrypted session snapshot for this Bot.
+  const snapshot = await workerApi<Snapshot>(
+    "auth_snapshot"
+  );
 
-  if (!snapshot.session_id || !snapshot.creds) {
-    throw new Error("WhatsApp session is not initialized");
+  if (
+    !snapshot ||
+    !snapshot.session_id ||
+    !snapshot.creds ||
+    !Array.isArray(snapshot.keys)
+  ) {
+    throw new Error(
+      "WhatsApp session snapshot is invalid"
+    );
   }
 
-  const creds = deserialize<AuthenticationState["creds"]>(
-    snapshot.creds
-  );
+  const creds = deserialize<
+    AuthenticationState["creds"]
+  >(snapshot.creds);
 
   const keyMap = new Map<string, string>();
 
-  for (const row of snapshot.keys ?? []) {
-    keyMap.set(`${row.key_type}:${row.key_id}`, row.value);
+  for (const row of snapshot.keys) {
+    if (
+      typeof row.key_type !== "string" ||
+      typeof row.key_id !== "string" ||
+      typeof row.value !== "string"
+    ) {
+      throw new Error(
+        "Invalid WhatsApp authentication key"
+      );
+    }
+
+    keyMap.set(
+      `${row.key_type}:${row.key_id}`,
+      row.value
+    );
   }
 
   let writeQueue = Promise.resolve();
   let writeFailed = false;
   let writeFailure: unknown;
 
-  const enqueueWrite = (records: WriteRecord[]): Promise<void> => {
+  const enqueueWrite = (
+    records: WriteRecord[]
+  ): Promise<void> => {
     const operation = writeQueue.then(async () => {
       if (writeFailed) {
         throw writeFailure;
@@ -101,23 +135,34 @@ export async function createAuthState(): Promise<{
     get: async <T extends keyof SignalDataTypeMap>(
       type: T,
       ids: string[]
-    ): Promise<{ [id: string]: SignalDataTypeMap[T] }> => {
-      const result: { [id: string]: SignalDataTypeMap[T] } = {};
+    ): Promise<{
+      [id: string]: SignalDataTypeMap[T]
+    }> => {
+      const result: {
+        [id: string]: SignalDataTypeMap[T]
+      } = {};
 
       for (const id of ids) {
-        const raw = keyMap.get(`${String(type)}:${id}`);
+        const raw = keyMap.get(
+          `${String(type)}:${id}`
+        );
 
         if (!raw) continue;
 
         let value = deserialize<unknown>(raw);
 
-        if (type === "app-state-sync-key" && value) {
-          value = proto.Message.AppStateSyncKeyData.fromObject(
-            value as object
-          );
+        if (
+          type === "app-state-sync-key" &&
+          value
+        ) {
+          value =
+            proto.Message.AppStateSyncKeyData.fromObject(
+              value as object
+            );
         }
 
-        result[id] = value as SignalDataTypeMap[T];
+        result[id] =
+          value as SignalDataTypeMap[T];
       }
 
       return result;
@@ -126,13 +171,22 @@ export async function createAuthState(): Promise<{
     set: async (data) => {
       const records: WriteRecord[] = [];
 
-      for (const [type, entries] of Object.entries(data)) {
+      for (
+        const [type, entries]
+        of Object.entries(data)
+      ) {
         if (!entries) continue;
 
-        for (const [keyId, value] of Object.entries(entries)) {
+        for (
+          const [keyId, value]
+          of Object.entries(entries)
+        ) {
           const mapKey = `${type}:${keyId}`;
 
-          if (value === null || value === undefined) {
+          if (
+            value === null ||
+            value === undefined
+          ) {
             keyMap.delete(mapKey);
 
             records.push({
@@ -163,7 +217,9 @@ export async function createAuthState(): Promise<{
       }
     },
 
-    listIds: async function* <T extends keyof SignalDataTypeMap>(
+    listIds: async function* <
+      T extends keyof SignalDataTypeMap
+    >(
       type: T
     ): AsyncGenerator<string> {
       const prefix = `${String(type)}:`;
