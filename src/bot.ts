@@ -1,4 +1,3 @@
-
 import makeWASocket, {
   DisconnectReason,
   type WASocket
@@ -25,12 +24,19 @@ export async function startBot(
   });
 
   let closed = false;
+  let stopping = false;
+  let saveFailed = false;
 
   socket.ev.on("creds.update", async () => {
+    if (stopping || saveFailed) return;
+
     try {
       await saveCreds();
     } catch (error) {
-      console.error("Auth save failed:", error);
+      saveFailed = true;
+
+      console.error("WhatsApp credentials save failed:", error);
+
       onDisconnect(false);
     }
   });
@@ -45,22 +51,35 @@ export async function startBot(
 
       const code = (
         update.lastDisconnect?.error as {
-          output?: { statusCode?: number };
+          output?: {
+            statusCode?: number;
+          };
         } | undefined
       )?.output?.statusCode;
 
-      onDisconnect(code === DisconnectReason.loggedOut);
+      const loggedOut = code === DisconnectReason.loggedOut;
+
+      console.error(
+        loggedOut
+          ? "WhatsApp session logged out"
+          : "WhatsApp connection closed"
+      );
+
+      onDisconnect(loggedOut);
     }
   });
 
   socket.ev.on("messages.upsert", async ({ messages, type }) => {
-    if (type !== "notify") return;
+    if (type !== "notify" || stopping) return;
 
     for (const message of messages) {
       if (!message.message || message.key.fromMe) continue;
+
+      // Ignore group messages in this basic command handler.
       if (message.key.remoteJid?.endsWith("@g.us")) continue;
 
       const jid = message.key.remoteJid;
+
       if (!jid) continue;
 
       const body =
@@ -70,21 +89,23 @@ export async function startBot(
 
       const command = body.trim().toLowerCase();
 
-      if (command === "!ping") {
-        await socket.sendMessage(jid, {
-          text: "J.A.R.V.I.S. is online."
-        });
-      }
-
-      if (command === "!help") {
-        await socket.sendMessage(jid, {
-          text: [
-            "J.A.R.V.I.S. MOVIE CENTER",
-            "",
-            "!ping - Check bot status",
-            "!help - Show commands"
-          ].join("\n")
-        });
+      try {
+        if (command === "!ping") {
+          await socket.sendMessage(jid, {
+            text: "J.A.R.V.I.S. is online."
+          });
+        } else if (command === "!help") {
+          await socket.sendMessage(jid, {
+            text: [
+              "J.A.R.V.I.S. MOVIE CENTER",
+              "",
+              "!ping - Check bot status",
+              "!help - Show commands"
+            ].join("\n")
+          });
+        }
+      } catch (error) {
+        console.error("Message handler error:", error);
       }
     }
   });
@@ -92,12 +113,19 @@ export async function startBot(
   return {
     socket,
 
-    stop: async () => {
-      if (closed) return;
-      closed = true;
+    stop: async (): Promise<void> => {
+      if (stopping) return;
 
-      await saveCreds();
-      socket.end(undefined);
+      stopping = true;
+
+      try {
+        await saveCreds();
+      } finally {
+        if (!closed) {
+          closed = true;
+          socket.end(undefined);
+        }
+      }
     }
   };
 }
