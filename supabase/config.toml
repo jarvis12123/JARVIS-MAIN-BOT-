@@ -1,0 +1,2 @@
+[functions.main-worker-api]
+verify_jwt = false
