@@ -1,4 +1,3 @@
-
 export async function getGitHubOidcToken(): Promise<string> {
   const requestUrl = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
   const requestToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
@@ -14,7 +13,7 @@ export async function getGitHubOidcToken(): Promise<string> {
     headers: {
       Authorization: `Bearer ${requestToken}`
     },
-    signal: AbortSignal.timeout(15000)
+    signal: AbortSignal.timeout(15_000)
   });
 
   if (!response.ok) {
