@@ -1,4 +1,3 @@
-
 import {
   BufferJSON,
   proto,
@@ -20,12 +19,31 @@ type Snapshot = {
   keys: AuthRecord[];
 };
 
+type WriteRecord = {
+  record_type: "creds" | "key";
+  key_type: string;
+  key_id: string;
+  value: string | null;
+};
+
+const BATCH_SIZE = 100;
+
 function serialize(value: unknown): string {
   return JSON.stringify(value, BufferJSON.replacer);
 }
 
 function deserialize<T>(value: string): T {
   return JSON.parse(value, BufferJSON.reviver) as T;
+}
+
+async function saveInBatches(records: WriteRecord[]): Promise<void> {
+  for (let i = 0; i < records.length; i += BATCH_SIZE) {
+    const batch = records.slice(i, i + BATCH_SIZE);
+
+    await workerApi("auth_write", {
+      records: batch
+    });
+  }
 }
 
 export async function createAuthState(): Promise<{
@@ -44,7 +62,7 @@ export async function createAuthState(): Promise<{
 
   const keyMap = new Map<string, string>();
 
-  for (const row of snapshot.keys) {
+  for (const row of snapshot.keys ?? []) {
     keyMap.set(`${row.key_type}:${row.key_id}`, row.value);
   }
 
@@ -52,18 +70,19 @@ export async function createAuthState(): Promise<{
     get: async <T extends keyof SignalDataTypeMap>(
       type: T,
       ids: string[]
-    ) => {
-      const result: Record<string, SignalDataTypeMap[T]> = {};
+    ): Promise<{ [id: string]: SignalDataTypeMap[T] }> => {
+      const result: { [id: string]: SignalDataTypeMap[T] } = {};
 
       for (const id of ids) {
         const raw = keyMap.get(`${String(type)}:${id}`);
+
         if (!raw) continue;
 
         let value = deserialize<unknown>(raw);
 
         if (type === "app-state-sync-key" && value) {
           value = proto.Message.AppStateSyncKeyData.fromObject(
-            value as Record<string, never>
+            value as object
           );
         }
 
@@ -74,16 +93,16 @@ export async function createAuthState(): Promise<{
     },
 
     set: async (data) => {
-      const records: Array<Record<string, unknown>> = [];
+      const records: WriteRecord[] = [];
 
       for (const [type, entries] of Object.entries(data)) {
         if (!entries) continue;
 
         for (const [keyId, value] of Object.entries(entries)) {
-          const key = `${type}:${keyId}`;
+          const mapKey = `${type}:${keyId}`;
 
           if (value === null || value === undefined) {
-            keyMap.delete(key);
+            keyMap.delete(mapKey);
 
             records.push({
               record_type: "key",
@@ -91,22 +110,25 @@ export async function createAuthState(): Promise<{
               key_id: keyId,
               value: null
             });
-          } else {
-            const serialized = serialize(value);
-            keyMap.set(key, serialized);
 
-            records.push({
-              record_type: "key",
-              key_type: type,
-              key_id: keyId,
-              value: serialized
-            });
+            continue;
           }
+
+          const serialized = serialize(value);
+
+          keyMap.set(mapKey, serialized);
+
+          records.push({
+            record_type: "key",
+            key_type: type,
+            key_id: keyId,
+            value: serialized
+          });
         }
       }
 
       if (records.length > 0) {
-        await workerApi("auth_write", { records });
+        await saveInBatches(records);
       }
     },
 
@@ -130,14 +152,19 @@ export async function createAuthState(): Promise<{
 
   const saveCreds = async (): Promise<void> => {
     await workerApi("auth_write", {
-      records: [{
-        record_type: "creds",
-        key_type: "creds",
-        key_id: "main",
-        value: serialize(state.creds)
-      }]
+      records: [
+        {
+          record_type: "creds",
+          key_type: "creds",
+          key_id: "main",
+          value: serialize(state.creds)
+        }
+      ]
     });
   };
 
-  return { state, saveCreds };
+  return {
+    state,
+    saveCreds
+  };
 }
