@@ -43,7 +43,10 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
+
+      - name: Typecheck
+        run: npm run typecheck
 
       - name: Build
         run: npm run build
@@ -85,12 +88,16 @@ jobs:
             throw new Error(result.error || "Repository authorization failed");
           }
 
+          if (!result.worker_instance_id || !result.run_id) {
+            throw new Error("Authorization response is incomplete");
+          }
+
           fs.appendFileSync(
             process.env.GITHUB_OUTPUT,
             `worker_id=${result.worker_instance_id}\nrun_id=${result.run_id}\n`
           );
 
-          console.log("Main Bot repository authorization successful");
+          console.log("Verified Main Bot repository authorization successful");
           NODE
 
       - name: Start Main Bot
