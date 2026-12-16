@@ -1,3 +1,4 @@
+
 import {
   BufferJSON,
   proto,
@@ -38,10 +39,8 @@ function deserialize<T>(value: string): T {
 
 async function saveInBatches(records: WriteRecord[]): Promise<void> {
   for (let i = 0; i < records.length; i += BATCH_SIZE) {
-    const batch = records.slice(i, i + BATCH_SIZE);
-
     await workerApi("auth_write", {
-      records: batch
+      records: records.slice(i, i + BATCH_SIZE)
     });
   }
 }
@@ -49,6 +48,7 @@ async function saveInBatches(records: WriteRecord[]): Promise<void> {
 export async function createAuthState(): Promise<{
   state: AuthenticationState;
   saveCreds: () => Promise<void>;
+  flushAuthWrites: () => Promise<void>;
 }> {
   const snapshot = await workerApi<Snapshot>("auth_snapshot");
 
@@ -65,6 +65,37 @@ export async function createAuthState(): Promise<{
   for (const row of snapshot.keys ?? []) {
     keyMap.set(`${row.key_type}:${row.key_id}`, row.value);
   }
+
+  let writeQueue = Promise.resolve();
+  let writeFailed = false;
+  let writeFailure: unknown;
+
+  const enqueueWrite = (records: WriteRecord[]): Promise<void> => {
+    const operation = writeQueue.then(async () => {
+      if (writeFailed) {
+        throw writeFailure;
+      }
+
+      await saveInBatches(records);
+    });
+
+    writeQueue = operation.catch(error => {
+      if (!writeFailed) {
+        writeFailed = true;
+        writeFailure = error;
+      }
+    });
+
+    return operation;
+  };
+
+  const flushAuthWrites = async (): Promise<void> => {
+    await writeQueue;
+
+    if (writeFailed) {
+      throw writeFailure;
+    }
+  };
 
   const keys: AuthenticationState["keys"] = {
     get: async <T extends keyof SignalDataTypeMap>(
@@ -128,7 +159,7 @@ export async function createAuthState(): Promise<{
       }
 
       if (records.length > 0) {
-        await saveInBatches(records);
+        await enqueueWrite(records);
       }
     },
 
@@ -151,20 +182,19 @@ export async function createAuthState(): Promise<{
   };
 
   const saveCreds = async (): Promise<void> => {
-    await workerApi("auth_write", {
-      records: [
-        {
-          record_type: "creds",
-          key_type: "creds",
-          key_id: "main",
-          value: serialize(state.creds)
-        }
-      ]
-    });
+    await enqueueWrite([
+      {
+        record_type: "creds",
+        key_type: "creds",
+        key_id: "main",
+        value: serialize(state.creds)
+      }
+    ]);
   };
 
   return {
     state,
-    saveCreds
+    saveCreds,
+    flushAuthWrites
   };
 }
