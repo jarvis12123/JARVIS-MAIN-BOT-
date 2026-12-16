@@ -2,11 +2,6 @@
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
 import { createRemoteJWKSet, jwtVerify } from "npm:jose@5.9.6";
 
-// ============================================================
-// J.A.R.V.I.S. MAIN WORKER API
-// GitHub Actions -> Supabase Edge Function -> Main Bot
-// ============================================================
-
 const ISSUER = "https://token.actions.githubusercontent.com";
 const AUDIENCE = "jarvis-main-bot";
 
@@ -25,14 +20,8 @@ const corsHeaders = {
 };
 
 const jwks = createRemoteJWKSet(
-  new URL(
-    "https://token.actions.githubusercontent.com/.well-known/jwks"
-  )
+  new URL("https://token.actions.githubusercontent.com/.well-known/jwks")
 );
-
-// ============================================================
-// TYPES
-// ============================================================
 
 type ApiAction =
   | "heartbeat"
@@ -41,13 +30,6 @@ type ApiAction =
   | "auth_snapshot"
   | "auth_write"
   | "get_settings";
-
-type AuthWriteRecord = {
-  record_type: "creds" | "key";
-  key_type: string;
-  key_id: string;
-  value: string | null;
-};
 
 type GitHubIdentity = {
   repositoryId: number;
@@ -63,6 +45,13 @@ type GitHubIdentity = {
   workerId: string;
 };
 
+type AuthWriteRecord = {
+  record_type: "creds" | "key";
+  key_type: string;
+  key_id: string;
+  value: string | null;
+};
+
 class ApiError extends Error {
   status: number;
 
@@ -73,10 +62,6 @@ class ApiError extends Error {
   }
 }
 
-// ============================================================
-// RESPONSE HELPERS
-// ============================================================
-
 function reply(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
@@ -85,26 +70,14 @@ function reply(data: unknown, status = 200): Response {
 }
 
 function success(data: unknown): Response {
-  return reply({
-    success: true,
-    data
-  });
+  return reply({ success: true, data });
 }
 
 function failure(message: string, status: number): Response {
-  return reply({
-    success: false,
-    error: message
-  }, status);
+  return reply({ success: false, error: message }, status);
 }
 
-// ============================================================
-// VALIDATION HELPERS
-// ============================================================
-
-function isObject(
-  value: unknown
-): value is Record<string, unknown> {
+function isObject(value: unknown): value is Record<string, unknown> {
   return (
     typeof value === "object" &&
     value !== null &&
@@ -117,10 +90,7 @@ function requiredString(
   name: string,
   status = 401
 ): string {
-  if (
-    typeof value !== "string" ||
-    value.length === 0
-  ) {
+  if (typeof value !== "string" || value.length === 0) {
     throw new ApiError(`Invalid ${name}`, status);
   }
 
@@ -128,16 +98,13 @@ function requiredString(
 }
 
 function safeInteger(value: unknown, name: string): number {
-  const number = Number(value);
+  const result = Number(value);
 
-  if (
-    !Number.isSafeInteger(number) ||
-    number < 1
-  ) {
+  if (!Number.isSafeInteger(result) || result < 1) {
     throw new ApiError(`Invalid ${name}`, 401);
   }
 
-  return number;
+  return result;
 }
 
 function workerIdentity(
@@ -148,100 +115,64 @@ function workerIdentity(
   return `gha-${repositoryId}-${runId}-${attempt}`;
 }
 
-function isValidSha(value: string): boolean {
-  return /^[a-fA-F0-9]{40}$/.test(value);
-}
-
-// ============================================================
-// SUPABASE ADMIN CLIENT
-// ============================================================
-
 function getSupabaseClient() {
   const supabaseUrl = Deno.env.get("SUPABASE_URL");
 
-  let secretKey = Deno.env.get(
-    "SUPABASE_SERVICE_ROLE_KEY"
-  );
+  let secretKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
 
-  const secretKeysRaw = Deno.env.get(
-    "SUPABASE_SECRET_KEYS"
-  );
+  const secretKeysRaw = Deno.env.get("SUPABASE_SECRET_KEYS");
 
   if (secretKeysRaw) {
     try {
       const parsed = JSON.parse(secretKeysRaw);
 
-      if (
-        isObject(parsed) &&
-        typeof parsed.default === "string"
-      ) {
+      if (isObject(parsed) && typeof parsed.default === "string") {
         secretKey = parsed.default;
       }
     } catch {
-      throw new Error(
-        "Supabase server key configuration is invalid"
-      );
+      throw new Error("Supabase server key configuration is invalid");
     }
   }
 
   if (!supabaseUrl || !secretKey) {
-    throw new Error(
-      "Supabase server credentials are unavailable"
-    );
+    throw new Error("Supabase server credentials are unavailable");
   }
 
-  return createClient(
-    supabaseUrl,
-    secretKey,
-    {
-      auth: {
-        persistSession: false,
-        autoRefreshToken: false
-      }
+  return createClient(supabaseUrl, secretKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false
     }
-  );
+  });
 }
 
 // ============================================================
-// GITHUB OIDC VALIDATION
+// GITHUB OIDC IDENTITY
 // ============================================================
 
 async function verifyGitHubIdentity(
   req: Request
 ): Promise<GitHubIdentity> {
-  const authorization =
-    req.headers.get("authorization") ?? "";
-
-  const token =
-    authorization.match(/^Bearer\s+(.+)$/i)?.[1];
+  const authorization = req.headers.get("authorization") ?? "";
+  const token = authorization.match(/^Bearer\s+(.+)$/i)?.[1];
 
   if (!token) {
-    throw new ApiError(
-      "Missing GitHub OIDC token",
-      401
-    );
+    throw new ApiError("Missing GitHub OIDC token", 401);
   }
 
   let payload;
 
   try {
-    const verified = await jwtVerify(
-      token,
-      jwks,
-      {
-        issuer: ISSUER,
-        audience: AUDIENCE,
-        algorithms: ["RS256"],
-        clockTolerance: 5
-      }
-    );
+    const verified = await jwtVerify(token, jwks, {
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      algorithms: ["RS256"],
+      clockTolerance: 5
+    });
 
     payload = verified.payload;
   } catch {
-    throw new ApiError(
-      "GitHub OIDC verification failed",
-      401
-    );
+    throw new ApiError("GitHub OIDC verification failed", 401);
   }
 
   const repositoryId = safeInteger(
@@ -254,67 +185,27 @@ async function verifyGitHubIdentity(
     "repository_owner_id"
   );
 
-  const runId = safeInteger(
-    payload.run_id,
-    "run_id"
-  );
+  const runId = safeInteger(payload.run_id, "run_id");
+  const runAttempt = safeInteger(payload.run_attempt, "run_attempt");
 
-  const runAttempt = safeInteger(
-    payload.run_attempt,
-    "run_attempt"
-  );
-
-  const repository = requiredString(
-    payload.repository,
-    "repository"
-  );
-
+  const repository = requiredString(payload.repository, "repository");
   const repositoryOwner = requiredString(
     payload.repository_owner,
     "repository_owner"
   );
 
-  const ref = requiredString(
-    payload.ref,
-    "ref"
-  );
+  const ref = requiredString(payload.ref, "ref");
+  const workflowRef = requiredString(payload.workflow_ref, "workflow_ref");
+  const eventName = requiredString(payload.event_name, "event_name");
+  const sha = requiredString(payload.sha, "sha");
 
-  const workflowRef = requiredString(
-    payload.workflow_ref,
-    "workflow_ref"
-  );
-
-  const eventName = requiredString(
-    payload.event_name,
-    "event_name"
-  );
-
-  const sha = requiredString(
-    payload.sha,
-    "sha"
-  );
-
-  if (!isValidSha(sha)) {
-    throw new ApiError(
-      "Invalid GitHub commit SHA",
-      401
-    );
+  if (!/^[a-f0-9]{40}$/i.test(sha)) {
+    throw new ApiError("Invalid GitHub commit SHA", 401);
   }
 
-  if (
-    !["workflow_dispatch", "schedule"].includes(eventName)
-  ) {
-    throw new ApiError(
-      "GitHub workflow event is not permitted",
-      403
-    );
+  if (!["workflow_dispatch", "schedule"].includes(eventName)) {
+    throw new ApiError("GitHub workflow event is not permitted", 403);
   }
-
-  const workerId = workerIdentity(
-    repositoryId,
-    runId,
-    runAttempt
-  );
 
   return {
     repositoryId,
@@ -327,12 +218,12 @@ async function verifyGitHubIdentity(
     sha,
     runId,
     runAttempt,
-    workerId
+    workerId: workerIdentity(repositoryId, runId, runAttempt)
   };
 }
 
 // ============================================================
-// VERIFIED REPOSITORY VALIDATION
+// VERIFIED REPOSITORY -> BOT INSTANCE
 // ============================================================
 
 async function verifyRepository(
@@ -340,50 +231,40 @@ async function verifyRepository(
   identity: GitHubIdentity
 ) {
   const { data: repo, error } = await db
-    .from("jarvis_worker_repositories")
-    .select(
-      [
-        "github_repository_id",
-        "github_owner_id",
-        "owner",
-        "repository_name",
-        "full_name",
-        "worker_role",
-        "default_branch",
-        "workflow_path",
-        "verification_status"
-      ].join(",")
-    )
+    .from("jarvis_bot_github_repositories")
+    .select(`
+      id,
+      bot_id,
+      owner_user_id,
+      github_repository_id,
+      github_owner_id,
+      owner,
+      repository_name,
+      full_name,
+      default_branch,
+      workflow_path,
+      verification_status
+    `)
     .eq("github_repository_id", identity.repositoryId)
     .eq("github_owner_id", identity.ownerId)
     .eq("full_name", identity.repository)
-    .eq("worker_role", "main_bot")
     .eq("verification_status", "verified")
     .maybeSingle();
 
   if (error) throw error;
 
   if (!repo) {
-    throw new ApiError(
-      "Repository is not verified for Main Bot",
-      403
-    );
+    throw new ApiError("Repository is not verified for this Bot", 403);
   }
 
   if (
-    repo.owner.toLowerCase() !==
-      identity.repositoryOwner.toLowerCase() ||
-    repo.repository_name !==
-      identity.repository.split("/")[1]
+    repo.owner.toLowerCase() !== identity.repositoryOwner.toLowerCase() ||
+    repo.repository_name !== identity.repository.split("/")[1]
   ) {
-    throw new ApiError(
-      "GitHub repository ownership mismatch",
-      403
-    );
+    throw new ApiError("GitHub repository ownership mismatch", 403);
   }
 
-  const expectedRef =
-    `refs/heads/${repo.default_branch}`;
+  const expectedRef = `refs/heads/${repo.default_branch}`;
 
   const expectedWorkflowRef =
     `${repo.full_name}/${repo.workflow_path}@${expectedRef}`;
@@ -398,11 +279,24 @@ async function verifyRepository(
     );
   }
 
-  return repo;
+  const { data: bot, error: botError } = await db
+    .from("jarvis_bot_instances")
+    .select("id,uid,owner_user_id,status")
+    .eq("id", repo.bot_id)
+    .eq("owner_user_id", repo.owner_user_id)
+    .maybeSingle();
+
+  if (botError) throw botError;
+
+  if (!bot || ["stopped", "error"].includes(bot.status)) {
+    throw new ApiError("Bot instance is not available", 409);
+  }
+
+  return { repo, bot };
 }
 
 // ============================================================
-// GITHUB RUN VALIDATION
+// VERIFIED GITHUB RUN
 // ============================================================
 
 async function verifyRun(
@@ -411,21 +305,20 @@ async function verifyRun(
   repo: Record<string, unknown>
 ) {
   const { data: run, error } = await db
-    .from("jarvis_worker_runs")
-    .select(
-      [
-        "id",
-        "github_repository_id",
-        "github_run_id",
-        "github_run_attempt",
-        "worker_role",
-        "commit_sha",
-        "branch_name",
-        "workflow_path",
-        "status",
-        "worker_instance_id"
-      ].join(",")
-    )
+    .from("jarvis_bot_worker_runs")
+    .select(`
+      id,
+      bot_id,
+      github_repository_id,
+      github_run_id,
+      github_run_attempt,
+      commit_sha,
+      branch_name,
+      workflow_path,
+      status,
+      worker_instance_id
+    `)
+    .eq("bot_id", repo.bot_id)
     .eq("github_repository_id", identity.repositoryId)
     .eq("github_run_id", identity.runId)
     .eq("github_run_attempt", identity.runAttempt)
@@ -434,34 +327,27 @@ async function verifyRun(
   if (error) throw error;
 
   if (!run) {
-    throw new ApiError(
-      "Authorized GitHub run record was not found",
-      403
-    );
+    throw new ApiError("Authorized GitHub run record was not found", 403);
   }
 
   if (
     Number(run.github_repository_id) !== identity.repositoryId ||
     Number(run.github_run_id) !== identity.runId ||
     Number(run.github_run_attempt) !== identity.runAttempt ||
-    run.worker_role !== "main_bot" ||
     run.commit_sha !== identity.sha ||
     run.branch_name !== repo.default_branch ||
     run.workflow_path !== repo.workflow_path ||
     run.worker_instance_id !== identity.workerId ||
     !["authorized", "running"].includes(run.status)
   ) {
-    throw new ApiError(
-      "GitHub run identity mismatch",
-      403
-    );
+    throw new ApiError("GitHub run identity mismatch", 403);
   }
 
   return run;
 }
 
 // ============================================================
-// WORKER LEASE VALIDATION
+// PER-BOT LEASE VALIDATION
 // ============================================================
 
 async function verifyLease(
@@ -471,75 +357,78 @@ async function verifyLease(
   allowExpired = false
 ) {
   const { data: control, error } = await db
-    .from("jarvis_main_worker_control")
-    .select(
-      [
-        "worker_status",
-        "lease_owner",
-        "active_run_id",
-        "lease_expires_at",
-        "stop_requested"
-      ].join(",")
-    )
-    .eq("id", 1)
-    .single();
+    .from("jarvis_bot_worker_control")
+    .select(`
+      worker_status,
+      lease_owner,
+      active_run_id,
+      lease_expires_at,
+      stop_requested
+    `)
+    .eq("bot_id", run.bot_id)
+    .maybeSingle();
 
   if (error) throw error;
 
   if (
+    !control ||
     control.lease_owner !== identity.workerId ||
     control.active_run_id !== run.id ||
-    !["running", "stopping"].includes(
-      control.worker_status
-    )
+    !["running", "stopping"].includes(control.worker_status)
   ) {
-    throw new ApiError(
-      "Worker lease ownership mismatch",
-      409
-    );
+    throw new ApiError("Worker lease ownership mismatch", 409);
   }
 
   const expiresAt = control.lease_expires_at
     ? new Date(control.lease_expires_at).getTime()
     : 0;
 
-  const expired =
-    !Number.isFinite(expiresAt) ||
-    expiresAt <= Date.now();
+  const expired = !Number.isFinite(expiresAt) || expiresAt <= Date.now();
 
   if (expired && !allowExpired) {
-    throw new ApiError(
-      "Worker lease expired",
-      409
-    );
+    throw new ApiError("Worker lease expired", 409);
   }
 
-  return {
-    control,
-    expired
-  };
+  return { control, expired };
 }
 
 // ============================================================
-// ENCRYPTION
-// AES-256-GCM
-// Compatible with existing Railway SESSION_SECRET format
+// SESSION RESOLUTION
+// ============================================================
+
+async function getBotSession(
+  db: ReturnType<typeof createClient>,
+  botId: string
+) {
+  const { data: session, error } = await db
+    .from("jarvis_bot_session_state")
+    .select("bot_id,session_id,status")
+    .eq("bot_id", botId)
+    .maybeSingle();
+
+  if (error) throw error;
+
+  if (!session || !session.session_id || session.status === "logged_out") {
+    throw new ApiError("WhatsApp session is not available", 409);
+  }
+
+  return session;
+}
+
+// ============================================================
+// AES-256-GCM ENCRYPTION
+// Compatible with Railway Worker Base64 fields
 // ============================================================
 
 async function getEncryptionKey(): Promise<CryptoKey> {
-  const hex =
-    Deno.env.get("JARVIS_SESSION_ENCRYPTION_KEY") ?? "";
+  const hex = Deno.env.get("JARVIS_SESSION_ENCRYPTION_KEY") ?? "";
 
   if (!/^[a-fA-F0-9]{64}$/.test(hex)) {
-    throw new Error(
-      "Session encryption key is not configured correctly"
-    );
+    throw new Error("Session encryption key is not configured correctly");
   }
 
   const bytes = new Uint8Array(
-    hex.match(/.{2}/g)!.map(
-      part => parseInt(part, 16)
-    )
+    hex.match(/.{2}/g)!.map(part => parseInt(part, 16))
   );
 
   return crypto.subtle.importKey(
@@ -570,18 +459,9 @@ function encodeBase64(value: Uint8Array): string {
   return btoa(binary);
 }
 
-async function encryptRecord(
-  value: string
-): Promise<{
-  ciphertext: string;
-  iv: string;
-  auth_tag: string;
-}> {
+async function encryptRecord(value: string) {
   const key = await getEncryptionKey();
-
-  const iv = crypto.getRandomValues(
-    new Uint8Array(12)
-  );
+  const iv = crypto.getRandomValues(new Uint8Array(12));
 
   const encrypted = new Uint8Array(
     await crypto.subtle.encrypt(
@@ -595,45 +475,29 @@ async function encryptRecord(
     )
   );
 
-  const ciphertext =
-    encrypted.slice(0, encrypted.length - 16);
-
-  const authTag =
-    encrypted.slice(encrypted.length - 16);
-
   return {
-    ciphertext: encodeBase64(ciphertext),
+    ciphertext: encodeBase64(encrypted.slice(0, encrypted.length - 16)),
     iv: encodeBase64(iv),
-    auth_tag: encodeBase64(authTag)
+    auth_tag: encodeBase64(encrypted.slice(encrypted.length - 16))
   };
 }
 
-async function decryptRecord(
-  row: {
-    ciphertext: string;
-    iv: string;
-    auth_tag: string;
-  }
-): Promise<string> {
+async function decryptRecord(row: {
+  ciphertext: string;
+  iv: string;
+  auth_tag: string;
+}): Promise<string> {
   const key = await getEncryptionKey();
 
   const iv = decodeBase64(row.iv);
   const ciphertext = decodeBase64(row.ciphertext);
   const authTag = decodeBase64(row.auth_tag);
 
-  if (
-    iv.length !== 12 ||
-    authTag.length !== 16
-  ) {
-    throw new Error(
-      "Invalid encrypted Auth State record"
-    );
+  if (iv.length !== 12 || authTag.length !== 16) {
+    throw new Error("Invalid encrypted Auth State record");
   }
 
-  const combined = new Uint8Array(
-    ciphertext.length + authTag.length
-  );
-
+  const combined = new Uint8Array(ciphertext.length + authTag.length);
   combined.set(ciphertext, 0);
   combined.set(authTag, ciphertext.length);
 
@@ -651,30 +515,14 @@ async function decryptRecord(
 }
 
 // ============================================================
-// AUTH SNAPSHOT
+// AUTH SNAPSHOT - BOT-SPECIFIC
 // ============================================================
 
 async function getAuthSnapshot(
-  db: ReturnType<typeof createClient>
+  db: ReturnType<typeof createClient>,
+  botId: string
 ) {
-  const { data: session, error: sessionError } =
-    await db
-      .from("jarvis_session_state")
-      .select("session_id,status")
-      .eq("id", 1)
-      .single();
-
-  if (sessionError) throw sessionError;
-
-  if (
-    !session.session_id ||
-    session.status === "logged_out"
-  ) {
-    throw new ApiError(
-      "WhatsApp session is not available",
-      409
-    );
-  }
+  const session = await getBotSession(db, botId);
 
   const rows: Array<{
     record_type: string;
@@ -687,10 +535,9 @@ async function getAuthSnapshot(
 
   while (true) {
     const { data, error } = await db
-      .from("jarvis_auth_state")
-      .select(
-        "record_type,key_type,key_id,ciphertext,iv,auth_tag"
-      )
+      .from("jarvis_bot_auth_state")
+      .select("record_type,key_type,key_id,ciphertext,iv,auth_tag")
+      .eq("bot_id", botId)
       .eq("session_id", session.session_id)
       .order("record_type", { ascending: true })
       .order("key_type", { ascending: true })
@@ -710,10 +557,7 @@ async function getAuthSnapshot(
       });
 
       if (rows.length > MAX_AUTH_RECORDS) {
-        throw new ApiError(
-          "Auth State record limit exceeded",
-          413
-        );
+        throw new ApiError("Auth State record limit exceeded", 413);
       }
     }
 
@@ -730,10 +574,7 @@ async function getAuthSnapshot(
   );
 
   if (!creds) {
-    throw new ApiError(
-      "WhatsApp credentials were not found",
-      409
-    );
+    throw new ApiError("WhatsApp credentials were not found", 409);
   }
 
   return {
@@ -750,49 +591,26 @@ async function getAuthSnapshot(
 }
 
 // ============================================================
-// AUTH WRITE
+// AUTH WRITE - BOT-SPECIFIC
 // ============================================================
 
 async function writeAuthRecords(
   db: ReturnType<typeof createClient>,
+  botId: string,
   records: unknown
 ) {
-  if (
-    !Array.isArray(records) ||
-    records.length < 1 ||
-    records.length > 100
-  ) {
-    throw new ApiError(
-      "Invalid Auth State batch",
-      400
-    );
+  if (!Array.isArray(records) || records.length < 1 || records.length > 100) {
+    throw new ApiError("Invalid Auth State batch", 400);
   }
 
-  const { data: session, error: sessionError } =
-    await db
-      .from("jarvis_session_state")
-      .select("session_id")
-      .eq("id", 1)
-      .single();
-
-  if (sessionError) throw sessionError;
-
-  if (!session.session_id) {
-    throw new ApiError(
-      "Session ID is missing",
-      409
-    );
-  }
+  const session = await getBotSession(db, botId);
 
   const upserts: Array<Record<string, unknown>> = [];
   const deletions: AuthWriteRecord[] = [];
 
   for (const raw of records) {
     if (!isObject(raw)) {
-      throw new ApiError(
-        "Invalid Auth State record",
-        400
-      );
+      throw new ApiError("Invalid Auth State record", 400);
     }
 
     const record = raw as unknown as AuthWriteRecord;
@@ -806,36 +624,25 @@ async function writeAuthRecords(
       record.key_id.length < 1 ||
       record.key_id.length > 500
     ) {
-      throw new ApiError(
-        "Invalid Auth State record metadata",
-        400
-      );
+      throw new ApiError("Invalid Auth State record metadata", 400);
     }
 
     if (
       record.record_type === "creds" &&
-      (
-        record.key_type !== "creds" ||
-        record.key_id !== "main"
-      )
+      (record.key_type !== "creds" || record.key_id !== "main")
     ) {
-      throw new ApiError(
-        "Invalid credentials record identifier",
-        400
-      );
+      throw new ApiError("Invalid credentials record identifier", 400);
     }
 
-    if (
-      record.record_type === "creds" &&
-      record.value === null
-    ) {
-      throw new ApiError(
-        "Credentials deletion is forbidden",
-        403
-      );
+    if (record.record_type === "creds" && record.value === null) {
+      throw new ApiError("Credentials deletion is forbidden", 403);
     }
 
     if (record.value === null) {
+      if (record.record_type !== "key") {
+        throw new ApiError("Invalid Auth State deletion", 403);
+      }
+
       deletions.push(record);
       continue;
     }
@@ -844,15 +651,13 @@ async function writeAuthRecords(
       typeof record.value !== "string" ||
       record.value.length > MAX_AUTH_VALUE_LENGTH
     ) {
-      throw new ApiError(
-        "Invalid Auth State value",
-        413
-      );
+      throw new ApiError("Invalid Auth State value", 413);
     }
 
     const encrypted = await encryptRecord(record.value);
 
     upserts.push({
+      bot_id: botId,
       session_id: session.session_id,
       record_type: record.record_type,
       key_type: record.key_type,
@@ -866,22 +671,19 @@ async function writeAuthRecords(
 
   if (upserts.length > 0) {
     const { error } = await db
-      .from("jarvis_auth_state")
-      .upsert(
-        upserts,
-        {
-          onConflict:
-            "session_id,record_type,key_type,key_id"
-        }
-      );
+      .from("jarvis_bot_auth_state")
+      .upsert(upserts, {
+        onConflict: "bot_id,session_id,record_type,key_type,key_id"
+      });
 
     if (error) throw error;
   }
 
   for (const record of deletions) {
     const { error } = await db
-      .from("jarvis_auth_state")
+      .from("jarvis_bot_auth_state")
       .delete()
+      .eq("bot_id", botId)
       .eq("session_id", session.session_id)
       .eq("record_type", "key")
       .eq("key_type", record.key_type)
@@ -893,12 +695,12 @@ async function writeAuthRecords(
   const savedAt = new Date().toISOString();
 
   const { error: updateError } = await db
-    .from("jarvis_session_state")
+    .from("jarvis_bot_session_state")
     .update({
       last_saved_at: savedAt,
       updated_at: savedAt
     })
-    .eq("id", 1)
+    .eq("bot_id", botId)
     .eq("session_id", session.session_id);
 
   if (updateError) throw updateError;
@@ -910,16 +712,18 @@ async function writeAuthRecords(
 }
 
 // ============================================================
-// HEARTBEAT
+// HEARTBEAT - PER BOT
 // ============================================================
 
 async function handleHeartbeat(
   db: ReturnType<typeof createClient>,
-  identity: GitHubIdentity
+  identity: GitHubIdentity,
+  bot: Record<string, unknown>
 ) {
   const { data: renewed, error } = await db.rpc(
-    "jarvis_renew_main_worker_lease",
+    "jarvis_renew_bot_worker_lease",
     {
+      p_bot_uid: bot.uid,
       p_worker_id: identity.workerId,
       p_lease_seconds: LEASE_SECONDS
     }
@@ -928,33 +732,23 @@ async function handleHeartbeat(
   if (error) throw error;
 
   if (renewed !== true) {
-    throw new ApiError(
-      "Worker lease renewal failed",
-      409
-    );
+    throw new ApiError("Worker lease renewal failed", 409);
   }
 
-  const { data: control, error: controlError } =
-    await db
-      .from("jarvis_main_worker_control")
-      .select(
-        "stop_requested,worker_status,lease_owner,active_run_id"
-      )
-      .eq("id", 1)
-      .single();
+  const { data: control, error: controlError } = await db
+    .from("jarvis_bot_worker_control")
+    .select("stop_requested,worker_status,lease_owner,active_run_id")
+    .eq("bot_id", bot.id)
+    .maybeSingle();
 
   if (controlError) throw controlError;
 
   if (
+    !control ||
     control.lease_owner !== identity.workerId ||
-    !["running", "stopping"].includes(
-      control.worker_status
-    )
+    !["running", "stopping"].includes(control.worker_status)
   ) {
-    throw new ApiError(
-      "Worker lease ownership changed",
-      409
-    );
+    throw new ApiError("Worker lease ownership changed", 409);
   }
 
   return {
@@ -964,11 +758,12 @@ async function handleHeartbeat(
 }
 
 // ============================================================
-// SESSION STATUS
+// SESSION STATUS - PER BOT
 // ============================================================
 
 async function updateSessionStatus(
   db: ReturnType<typeof createClient>,
+  botId: string,
   body: Record<string, unknown>
 ) {
   const allowedStatuses = [
@@ -983,12 +778,10 @@ async function updateSessionStatus(
     typeof body.status !== "string" ||
     !allowedStatuses.includes(body.status)
   ) {
-    throw new ApiError(
-      "Invalid WhatsApp session status",
-      400
-    );
+    throw new ApiError("Invalid WhatsApp session status", 400);
   }
 
+  const session = await getBotSession(db, botId);
   const now = new Date().toISOString();
 
   const update: Record<string, unknown> = {
@@ -999,18 +792,12 @@ async function updateSessionStatus(
   if (body.status === "connected") {
     update.connected_at = now;
 
-    if (
-      body.account_jid !== undefined &&
-      body.account_jid !== null
-    ) {
+    if (body.account_jid !== undefined && body.account_jid !== null) {
       if (
         typeof body.account_jid !== "string" ||
         body.account_jid.length > 150
       ) {
-        throw new ApiError(
-          "Invalid account identifier",
-          400
-        );
+        throw new ApiError("Invalid account identifier", 400);
       }
 
       update.account_jid = body.account_jid;
@@ -1022,19 +809,46 @@ async function updateSessionStatus(
   }
 
   const { data, error } = await db
-    .from("jarvis_session_state")
+    .from("jarvis_bot_session_state")
     .update(update)
-    .eq("id", 1)
-    .select("id")
+    .eq("bot_id", botId)
+    .eq("session_id", session.session_id)
+    .select("bot_id")
     .maybeSingle();
 
   if (error) throw error;
 
   if (!data) {
-    throw new ApiError(
-      "WhatsApp session state row was not found",
-      409
-    );
+    throw new ApiError("WhatsApp session state row was not found", 409);
+  }
+
+  if (body.status === "connected") {
+    const { error: botError } = await db
+      .from("jarvis_bot_instances")
+      .update({
+        status: "running",
+        account_jid:
+          typeof body.account_jid === "string"
+            ? body.account_jid
+            : null,
+        updated_at: now
+      })
+      .eq("id", botId);
+
+    if (botError) throw botError;
+  }
+
+  if (body.status === "logged_out") {
+    const { error: botError } = await db
+      .from("jarvis_bot_instances")
+      .update({
+        status: "pairing_pending",
+        account_jid: null,
+        updated_at: now
+      })
+      .eq("id", botId);
+
+    if (botError) throw botError;
   }
 
   return {
@@ -1051,23 +865,18 @@ async function releaseWorker(
   db: ReturnType<typeof createClient>,
   run: Record<string, unknown>,
   identity: GitHubIdentity,
+  bot: Record<string, unknown>,
   body: Record<string, unknown>
 ) {
   const finalStatus =
-    body.final_status === "error"
-      ? "error"
-      : "idle";
+    body.final_status === "error" ? "error" : "idle";
 
-  await verifyLease(
-    db,
-    run,
-    identity,
-    true
-  );
+  await verifyLease(db, run, identity, true);
 
   const { data: released, error } = await db.rpc(
-    "jarvis_release_main_worker_lease",
+    "jarvis_release_bot_worker_lease",
     {
+      p_bot_uid: bot.uid,
       p_worker_id: identity.workerId,
       p_final_status: finalStatus
     }
@@ -1076,24 +885,23 @@ async function releaseWorker(
   if (error) throw error;
 
   if (released !== true) {
-    throw new ApiError(
-      "Worker lease release failed",
-      409
-    );
+    throw new ApiError("Worker lease release failed", 409);
   }
 
   const now = new Date().toISOString();
 
   const { error: runError } = await db
-    .from("jarvis_worker_runs")
+    .from("jarvis_bot_worker_runs")
     .update({
-      status:
+      status: finalStatus === "error" ? "failed" : "completed",
+      finished_at: now,
+      error_message:
         finalStatus === "error"
-          ? "failed"
-          : "completed",
-      finished_at: now
+          ? "Worker stopped after an error"
+          : null
     })
     .eq("id", run.id)
+    .eq("bot_id", bot.id)
     .eq("worker_instance_id", identity.workerId);
 
   if (runError) throw runError;
@@ -1105,7 +913,7 @@ async function releaseWorker(
 }
 
 // ============================================================
-// SAFE SETTINGS
+// SAFE SETTINGS - PER BOT
 // ============================================================
 
 const SAFE_SETTING_KEYS = new Set([
@@ -1120,11 +928,13 @@ const SAFE_SETTING_KEYS = new Set([
 ]);
 
 async function getSafeSettings(
-  db: ReturnType<typeof createClient>
+  db: ReturnType<typeof createClient>,
+  botId: string
 ) {
   const { data, error } = await db
-    .from("jarvis_bot_settings")
-    .select("setting_key,setting_value");
+    .from("jarvis_bot_instance_settings")
+    .select("setting_key,setting_value")
+    .eq("bot_id", botId);
 
   if (error) throw error;
 
@@ -1134,36 +944,26 @@ async function getSafeSettings(
 }
 
 // ============================================================
-// REQUEST BODY - STRICT SIZE LIMIT
+// REQUEST BODY LIMITS
 // ============================================================
 
 async function readRequestBody(
   req: Request
 ): Promise<Record<string, unknown>> {
-  const contentLengthHeader =
-    req.headers.get("content-length");
+  const contentLengthHeader = req.headers.get("content-length");
 
   if (contentLengthHeader !== null) {
     if (!/^\d+$/.test(contentLengthHeader)) {
-      throw new ApiError(
-        "Invalid Content-Length header",
-        400
-      );
+      throw new ApiError("Invalid Content-Length header", 400);
     }
 
     if (Number(contentLengthHeader) > MAX_REQUEST_BYTES) {
-      throw new ApiError(
-        "Request body is too large",
-        413
-      );
+      throw new ApiError("Request body is too large", 413);
     }
   }
 
   if (!req.body) {
-    throw new ApiError(
-      "Request body is missing",
-      400
-    );
+    throw new ApiError("Request body is missing", 400);
   }
 
   const reader = req.body.getReader();
@@ -1180,11 +980,7 @@ async function readRequestBody(
 
       if (totalBytes > MAX_REQUEST_BYTES) {
         await reader.cancel();
-
-        throw new ApiError(
-          "Request body is too large",
-          413
-        );
+        throw new ApiError("Request body is too large", 413);
       }
 
       chunks.push(value);
@@ -1208,17 +1004,11 @@ async function readRequestBody(
       new TextDecoder("utf-8", { fatal: true }).decode(bytes)
     );
   } catch {
-    throw new ApiError(
-      "Invalid JSON request body",
-      400
-    );
+    throw new ApiError("Invalid JSON request body", 400);
   }
 
   if (!isObject(body)) {
-    throw new ApiError(
-      "Invalid request body",
-      400
-    );
+    throw new ApiError("Invalid request body", 400);
   }
 
   return body;
@@ -1230,40 +1020,27 @@ async function readRequestBody(
 
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
-    return new Response(
-      "ok",
-      { headers: corsHeaders }
-    );
+    return new Response("ok", { headers: corsHeaders });
   }
 
   if (req.method !== "POST") {
-    return failure(
-      "Method not allowed",
-      405
-    );
+    return failure("Method not allowed", 405);
   }
 
   try {
     // 1. Verify GitHub OIDC identity.
     const identity = await verifyGitHubIdentity(req);
 
-    // 2. Create server-side Supabase client.
+    // 2. Create trusted Supabase admin client.
     const db = getSupabaseClient();
 
-    // 3. Verify repository identity and policy.
-    const repo = await verifyRepository(
-      db,
-      identity
-    );
+    // 3. Resolve verified repository and Bot instance.
+    const { repo, bot } = await verifyRepository(db, identity);
 
-    // 4. Verify exact authorized GitHub run.
-    const run = await verifyRun(
-      db,
-      identity,
-      repo
-    );
+    // 4. Verify the exact GitHub run.
+    const run = await verifyRun(db, identity, repo);
 
-    // 5. Read and validate bounded request body.
+    // 5. Parse the request.
     const body = await readRequestBody(req);
 
     const action = requiredString(
@@ -1282,120 +1059,64 @@ Deno.serve(async (req: Request) => {
     ];
 
     if (!allowedActions.includes(action)) {
-      throw new ApiError(
-        "Unknown worker action",
-        400
-      );
+      throw new ApiError("Unknown worker action", 400);
     }
 
-    // 6. Verify active lease.
-    // Release is the only action allowed after expiry.
+    // 6. Verify this Bot's lease.
     if (action !== "release") {
-      await verifyLease(
-        db,
-        run,
-        identity,
-        false
-      );
+      await verifyLease(db, run, identity, false);
     }
 
-    // 7. Mark authorized run as running.
-    if (
-      run.status === "authorized" &&
-      action !== "release"
-    ) {
-      const { error } = await db
-        .from("jarvis_worker_runs")
-        .update({
-          status: "running"
-        })
-        .eq("id", run.id)
-        .eq("status", "authorized");
-
-      if (error) throw error;
-    }
-
-    // ACTION: HEARTBEAT
+    // 7. Handle requested action.
     if (action === "heartbeat") {
-      const result = await handleHeartbeat(
-        db,
-        identity
+      return success(
+        await handleHeartbeat(db, identity, bot)
       );
-
-      return success(result);
     }
 
-    // ACTION: RELEASE
     if (action === "release") {
-      const result = await releaseWorker(
-        db,
-        run,
-        identity,
-        body
+      return success(
+        await releaseWorker(db, run, identity, bot, body)
       );
-
-      return success(result);
     }
 
-    // ACTION: SESSION STATUS
     if (action === "session_status") {
-      const result = await updateSessionStatus(
-        db,
-        body
+      return success(
+        await updateSessionStatus(db, bot.id, body)
       );
-
-      return success(result);
     }
 
-    // ACTION: AUTH SNAPSHOT
     if (action === "auth_snapshot") {
-      const result = await getAuthSnapshot(db);
-
-      return success(result);
-    }
-
-    // ACTION: AUTH WRITE
-    if (action === "auth_write") {
-      const result = await writeAuthRecords(
-        db,
-        body.records
+      return success(
+        await getAuthSnapshot(db, bot.id)
       );
-
-      return success(result);
     }
 
-    // ACTION: GET SETTINGS
+    if (action === "auth_write") {
+      return success(
+        await writeAuthRecords(db, bot.id, body.records)
+      );
+    }
+
     if (action === "get_settings") {
-      const result = await getSafeSettings(db);
-
-      return success(result);
+      return success(
+        await getSafeSettings(db, bot.id)
+      );
     }
 
-    throw new ApiError(
-      "Unsupported worker action",
-      400
-    );
+    throw new ApiError("Unsupported worker action", 400);
 
   } catch (error) {
     if (error instanceof ApiError) {
-      return failure(
-        error.message,
-        error.status
-      );
+      return failure(error.message, error.status);
     }
 
-    // Never log tokens, credentials, encryption keys,
-    // decrypted Auth State or request bodies.
+    // Never log tokens, credentials, keys or decrypted Auth State.
     console.error(
       "main-worker-api internal error:",
-      error instanceof Error
-        ? error.message
-        : "Unknown error"
+      error instanceof Error ? error.message : "Unknown error"
     );
 
-    return failure(
-      "Main Worker API request failed",
-      500
-    );
+    return failure("Main Worker API request failed", 500);
   }
 });
