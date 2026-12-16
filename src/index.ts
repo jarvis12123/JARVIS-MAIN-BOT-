@@ -1,26 +1,46 @@
-
 import { config } from "./config.js";
 import { startBot } from "./bot.js";
 import { startHeartbeat } from "./heartbeat.js";
 import { workerApi } from "./worker-api.js";
 
-async function main() {
+async function main(): Promise<void> {
   console.log("Starting JARVIS Main Bot");
 
   let stopping = false;
   let heartbeatStop: (() => void) | undefined;
   let botStop: (() => Promise<void>) | undefined;
+  let runTimer: ReturnType<typeof setTimeout> | undefined;
 
-  const shutdown = async (reason: string, failed = false) => {
+  let resolveFinished!: () => void;
+
+  const finished = new Promise<void>((resolve) => {
+    resolveFinished = resolve;
+  });
+
+  const shutdown = async (
+    reason: string,
+    failed = false
+  ): Promise<void> => {
     if (stopping) return;
+
     stopping = true;
 
     console.log(`Graceful shutdown: ${reason}`);
 
-    if (heartbeatStop) heartbeatStop();
+    if (runTimer) {
+      clearTimeout(runTimer);
+      runTimer = undefined;
+    }
+
+    if (heartbeatStop) {
+      heartbeatStop();
+      heartbeatStop = undefined;
+    }
 
     try {
-      if (botStop) await botStop();
+      if (botStop) {
+        await botStop();
+      }
     } catch (error) {
       console.error("Bot shutdown error:", error);
       failed = true;
@@ -36,6 +56,8 @@ async function main() {
     }
 
     process.exitCode = failed ? 1 : 0;
+
+    resolveFinished();
   };
 
   process.once("SIGTERM", () => {
@@ -49,42 +71,38 @@ async function main() {
   try {
     const bot = await startBot((loggedOut) => {
       void shutdown(
-        loggedOut ? "WhatsApp logged out" : "WhatsApp disconnected",
+        loggedOut
+          ? "WhatsApp logged out"
+          : "WhatsApp disconnected",
         true
       );
     });
 
     botStop = bot.stop;
 
+    if (stopping) {
+      await botStop();
+      return;
+    }
+
     heartbeatStop = startHeartbeat((error) => {
       console.error("Heartbeat failure:", error);
       void shutdown("Heartbeat lost", true);
     });
 
-    const runTimer = setTimeout(() => {
+    runTimer = setTimeout(() => {
       void shutdown("Execution window completed");
     }, config.runWindowMinutes * 60 * 1000);
 
-    const originalShutdown = shutdown;
+    console.log(
+      `Worker active for ${config.runWindowMinutes} minutes`
+    );
 
-    // Keep the process alive until shutdown.
-    await new Promise<void>((resolve) => {
-      const check = setInterval(() => {
-        if (stopping) {
-          clearInterval(check);
-          clearTimeout(runTimer);
-          resolve();
-        }
-      }, 1000);
-    });
-
-    clearTimeout(runTimer);
-    await originalShutdown("Worker stopped");
+    await finished;
   } catch (error) {
-    console.error("Main Bot failed:", error);
+    console.error("Main Bot startup failed:", error);
 
     await shutdown("Startup failure", true);
-    process.exitCode = 1;
   }
 }
 
