@@ -1,3 +1,4 @@
+
 import { config } from "./config.js";
 import { getGitHubOidcToken } from "./github-oidc.js";
 
@@ -7,8 +8,16 @@ type WorkerApiResponse<T> = {
   error?: string;
 };
 
+export type WorkerApiAction =
+  | "heartbeat"
+  | "release"
+  | "session_status"
+  | "auth_snapshot"
+  | "auth_write"
+  | "get_settings";
+
 export async function workerApi<T = unknown>(
-  action: string,
+  action: WorkerApiAction,
   payload: Record<string, unknown> = {}
 ): Promise<T> {
   if (!action || typeof action !== "string") {
@@ -21,11 +30,12 @@ export async function workerApi<T = unknown>(
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json"
+      "Content-Type": "application/json",
+      Accept: "application/json"
     },
     body: JSON.stringify({
-      action,
-      ...payload
+      ...payload,
+      action
     }),
     signal: AbortSignal.timeout(30_000)
   });
@@ -47,5 +57,9 @@ export async function workerApi<T = unknown>(
     );
   }
 
-  return result.data as T;
+  if (result.data === undefined) {
+    throw new Error("Worker API response is missing data");
+  }
+
+  return result.data;
 }
