@@ -14,7 +14,11 @@ export async function startBot(
   socket: WASocket;
   stop: () => Promise<void>;
 }> {
-  const { state, saveCreds } = await createAuthState();
+  const {
+    state,
+    saveCreds,
+    flushAuthWrites
+  } = await createAuthState();
 
   await workerApi("session_status", {
     status: "connecting"
@@ -34,6 +38,8 @@ export async function startBot(
   let saveFailed = false;
   let saveQueue = Promise.resolve();
 
+  const activeHandlers = new Set<Promise<void>>();
+
   socket.ev.on("creds.update", () => {
     if (stopping || saveFailed) return;
 
@@ -41,12 +47,18 @@ export async function startBot(
       .then(() => saveCreds())
       .catch(async error => {
         saveFailed = true;
-        console.error("WhatsApp credentials save failed:", error);
+
+        console.error(
+          "WhatsApp credentials save failed:",
+          error
+        );
 
         try {
-          await workerApi("session_status", { status: "error" });
+          await workerApi("session_status", {
+            status: "error"
+          });
         } catch {
-          // The worker will also stop if the API is unavailable.
+          // Shutdown will handle the persistence failure.
         }
 
         onDisconnect(false);
@@ -61,7 +73,11 @@ export async function startBot(
         status: "connected",
         account_jid: socket.user?.id ?? null
       }).catch(error => {
-        console.error("Could not update connected status:", error);
+        console.error(
+          "Could not update connected status:",
+          error
+        );
+
         onDisconnect(false);
       });
     }
@@ -81,51 +97,72 @@ export async function startBot(
         status: loggedOut ? "logged_out" : "disconnected"
       })
         .catch(error => {
-          console.error("Could not update disconnected status:", error);
+          console.error(
+            "Could not update disconnected status:",
+            error
+          );
         })
         .finally(() => {
-          if (!stopping) onDisconnect(loggedOut);
+          if (!stopping) {
+            onDisconnect(loggedOut);
+          }
         });
     }
   });
 
-  socket.ev.on("messages.upsert", async ({ messages, type }) => {
+  socket.ev.on("messages.upsert", ({ messages, type }) => {
     if (type !== "notify" || stopping) return;
 
-    for (const message of messages) {
-      if (!message.message || message.key.fromMe) continue;
+    const task = (async (): Promise<void> => {
+      for (const message of messages) {
+        if (stopping) break;
 
-      if (message.key.remoteJid?.endsWith("@g.us")) continue;
+        if (!message.message || message.key.fromMe) continue;
 
-      const jid = message.key.remoteJid;
-      if (!jid) continue;
-
-      const body =
-        message.message.conversation ??
-        message.message.extendedTextMessage?.text ??
-        "";
-
-      const command = body.trim().toLowerCase();
-
-      try {
-        if (command === "!ping") {
-          await socket.sendMessage(jid, {
-            text: "J.A.R.V.I.S. is online."
-          });
-        } else if (command === "!help") {
-          await socket.sendMessage(jid, {
-            text: [
-              "J.A.R.V.I.S. MOVIE CENTER",
-              "",
-              "!ping - Check bot status",
-              "!help - Show commands"
-            ].join("\n")
-          });
+        if (message.key.remoteJid?.endsWith("@g.us")) {
+          continue;
         }
-      } catch (error) {
-        console.error("Message handler error:", error);
+
+        const jid = message.key.remoteJid;
+        if (!jid) continue;
+
+        const body =
+          message.message.conversation ??
+          message.message.extendedTextMessage?.text ??
+          "";
+
+        const command = body.trim().toLowerCase();
+
+        try {
+          if (command === "!ping") {
+            await socket.sendMessage(jid, {
+              text: "J.A.R.V.I.S. is online."
+            });
+          } else if (command === "!help") {
+            await socket.sendMessage(jid, {
+              text: [
+                "J.A.R.V.I.S. MOVIE CENTER",
+                "",
+                "!ping - Check bot status",
+                "!help - Show commands"
+              ].join("\n")
+            });
+          }
+        } catch (error) {
+          console.error("Message handler error:", error);
+        }
       }
-    }
+    })();
+
+    activeHandlers.add(task);
+
+    void task.then(
+      () => activeHandlers.delete(task),
+      error => {
+        activeHandlers.delete(task);
+        console.error("Message handler failed:", error);
+      }
+    );
   });
 
   return {
@@ -136,15 +173,29 @@ export async function startBot(
 
       stopping = true;
 
-      try {
-        await saveQueue;
-        await saveCreds();
-      } finally {
-        if (!closed) {
-          closed = true;
-          socket.end(undefined);
-        }
+      // Wait for already-running message handlers.
+      await Promise.all([...activeHandlers]);
+
+      // Close the socket before the final persistence pass.
+      if (!closed) {
+        closed = true;
+        socket.end(undefined);
       }
+
+      // Finish credential writes already queued.
+      await saveQueue;
+
+      if (saveFailed) {
+        throw new Error(
+          "Credential persistence failed before shutdown"
+        );
+      }
+
+      // Persist the latest credentials and all queued auth keys.
+      await saveCreds();
+      await flushAuthWrites();
+
+      console.log("WhatsApp auth state saved successfully");
     }
   };
 }
