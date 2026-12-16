@@ -1,13 +1,15 @@
-
 import { workerApi } from "./worker-api.js";
+
+const HEARTBEAT_INTERVAL_MS = 60_000;
 
 export function startHeartbeat(
   onFailure: (error: Error) => void
 ): () => void {
   let stopped = false;
   let busy = false;
+  let failureReported = false;
 
-  const timer = setInterval(async () => {
+  const tick = async (): Promise<void> => {
     if (stopped || busy) return;
 
     busy = true;
@@ -15,14 +17,27 @@ export function startHeartbeat(
     try {
       await workerApi("heartbeat");
     } catch (error) {
-      stopped = true;
-      onFailure(
-        error instanceof Error ? error : new Error("Heartbeat failed")
-      );
+      if (!failureReported) {
+        failureReported = true;
+        stopped = true;
+
+        onFailure(
+          error instanceof Error
+            ? error
+            : new Error("Heartbeat failed")
+        );
+      }
     } finally {
       busy = false;
     }
-  }, 60_000);
+  };
+
+  // First heartbeat immediately.
+  void tick();
+
+  const timer = setInterval(() => {
+    void tick();
+  }, HEARTBEAT_INTERVAL_MS);
 
   return () => {
     stopped = true;
