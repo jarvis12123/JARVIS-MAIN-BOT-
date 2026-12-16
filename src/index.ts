@@ -4,31 +4,29 @@ import { startBot } from "./bot.js";
 import { startHeartbeat } from "./heartbeat.js";
 import { workerApi } from "./worker-api.js";
 
+type BotHandle = Awaited<ReturnType<typeof startBot>>;
+
 async function main(): Promise<void> {
   console.log("Starting JARVIS Main Bot");
 
   let stopping = false;
-  let heartbeatStop: (() => void) | undefined;
   let botStop: (() => Promise<void>) | undefined;
+  let startupPromise: Promise<BotHandle> | undefined;
+  let heartbeatStop: (() => void) | undefined;
   let runTimer: ReturnType<typeof setTimeout> | undefined;
-
   let shutdownPromise: Promise<void> | undefined;
-
-  const finished = new Promise<void>((resolve) => {
-    const complete = resolve;
-
-    process.once("beforeExit", () => complete());
-  });
 
   const shutdown = (
     reason: string,
-    failed = false
+    initiallyFailed = false
   ): Promise<void> => {
     if (shutdownPromise) return shutdownPromise;
 
     stopping = true;
 
     shutdownPromise = (async () => {
+      let failed = initiallyFailed;
+
       console.log(`Graceful shutdown: ${reason}`);
 
       if (runTimer) {
@@ -39,6 +37,18 @@ async function main(): Promise<void> {
       heartbeatStop?.();
       heartbeatStop = undefined;
 
+      // Wait until startup finishes before releasing the lease.
+      if (startupPromise && !botStop) {
+        try {
+          const bot = await startupPromise;
+          botStop = bot.stop;
+        } catch (error) {
+          console.error("Bot startup did not complete:", error);
+          failed = true;
+        }
+      }
+
+      // Save session state and stop the WhatsApp socket.
       try {
         if (botStop) {
           await botStop();
@@ -48,10 +58,12 @@ async function main(): Promise<void> {
         failed = true;
       }
 
+      // Release the lease only after shutdown has completed.
       try {
         await workerApi("release", {
           final_status: failed ? "error" : "idle"
         });
+        console.log("Main Worker lease released");
       } catch (error) {
         console.error("Worker lease release failed:", error);
         failed = true;
@@ -72,7 +84,7 @@ async function main(): Promise<void> {
   });
 
   try {
-    const bot = await startBot((loggedOut) => {
+    startupPromise = startBot((loggedOut) => {
       void shutdown(
         loggedOut
           ? "WhatsApp logged out"
@@ -81,10 +93,12 @@ async function main(): Promise<void> {
       );
     });
 
+    const bot = await startupPromise;
     botStop = bot.stop;
 
+    // A stop request may have arrived during startup.
     if (stopping) {
-      await botStop();
+      await shutdownPromise;
       return;
     }
 
