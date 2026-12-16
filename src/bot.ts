@@ -1,9 +1,10 @@
+
 import makeWASocket, {
   DisconnectReason,
   type WASocket
 } from "@whiskeysockets/baileys";
 
-import pino from "pino";
+import { pino } from "pino";
 import { createAuthState } from "./auth-store.js";
 
 export async function startBot(
@@ -34,9 +35,7 @@ export async function startBot(
       await saveCreds();
     } catch (error) {
       saveFailed = true;
-
       console.error("WhatsApp credentials save failed:", error);
-
       onDisconnect(false);
     }
   });
@@ -51,21 +50,11 @@ export async function startBot(
 
       const code = (
         update.lastDisconnect?.error as {
-          output?: {
-            statusCode?: number;
-          };
+          output?: { statusCode?: number };
         } | undefined
       )?.output?.statusCode;
 
-      const loggedOut = code === DisconnectReason.loggedOut;
-
-      console.error(
-        loggedOut
-          ? "WhatsApp session logged out"
-          : "WhatsApp connection closed"
-      );
-
-      onDisconnect(loggedOut);
+      onDisconnect(code === DisconnectReason.loggedOut);
     }
   });
 
@@ -75,11 +64,9 @@ export async function startBot(
     for (const message of messages) {
       if (!message.message || message.key.fromMe) continue;
 
-      // Ignore group messages in this basic command handler.
       if (message.key.remoteJid?.endsWith("@g.us")) continue;
 
       const jid = message.key.remoteJid;
-
       if (!jid) continue;
 
       const body =
