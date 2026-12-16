@@ -1,3 +1,4 @@
+
 import { config } from "./config.js";
 import { startBot } from "./bot.js";
 import { startHeartbeat } from "./heartbeat.js";
@@ -11,53 +12,55 @@ async function main(): Promise<void> {
   let botStop: (() => Promise<void>) | undefined;
   let runTimer: ReturnType<typeof setTimeout> | undefined;
 
-  let resolveFinished!: () => void;
+  let shutdownPromise: Promise<void> | undefined;
 
   const finished = new Promise<void>((resolve) => {
-    resolveFinished = resolve;
+    const complete = resolve;
+
+    process.once("beforeExit", () => complete());
   });
 
-  const shutdown = async (
+  const shutdown = (
     reason: string,
     failed = false
   ): Promise<void> => {
-    if (stopping) return;
+    if (shutdownPromise) return shutdownPromise;
 
     stopping = true;
 
-    console.log(`Graceful shutdown: ${reason}`);
+    shutdownPromise = (async () => {
+      console.log(`Graceful shutdown: ${reason}`);
 
-    if (runTimer) {
-      clearTimeout(runTimer);
-      runTimer = undefined;
-    }
-
-    if (heartbeatStop) {
-      heartbeatStop();
-      heartbeatStop = undefined;
-    }
-
-    try {
-      if (botStop) {
-        await botStop();
+      if (runTimer) {
+        clearTimeout(runTimer);
+        runTimer = undefined;
       }
-    } catch (error) {
-      console.error("Bot shutdown error:", error);
-      failed = true;
-    }
 
-    try {
-      await workerApi("release", {
-        final_status: failed ? "error" : "idle"
-      });
-    } catch (error) {
-      console.error("Worker lease release failed:", error);
-      failed = true;
-    }
+      heartbeatStop?.();
+      heartbeatStop = undefined;
 
-    process.exitCode = failed ? 1 : 0;
+      try {
+        if (botStop) {
+          await botStop();
+        }
+      } catch (error) {
+        console.error("Bot shutdown error:", error);
+        failed = true;
+      }
 
-    resolveFinished();
+      try {
+        await workerApi("release", {
+          final_status: failed ? "error" : "idle"
+        });
+      } catch (error) {
+        console.error("Worker lease release failed:", error);
+        failed = true;
+      }
+
+      process.exitCode = failed ? 1 : 0;
+    })();
+
+    return shutdownPromise;
   };
 
   process.once("SIGTERM", () => {
@@ -85,10 +88,15 @@ async function main(): Promise<void> {
       return;
     }
 
-    heartbeatStop = startHeartbeat((error) => {
-      console.error("Heartbeat failure:", error);
-      void shutdown("Heartbeat lost", true);
-    });
+    heartbeatStop = startHeartbeat(
+      (error) => {
+        console.error("Heartbeat failure:", error);
+        void shutdown("Heartbeat lost", true);
+      },
+      () => {
+        void shutdown("Admin stop requested");
+      }
+    );
 
     runTimer = setTimeout(() => {
       void shutdown("Execution window completed");
@@ -98,10 +106,18 @@ async function main(): Promise<void> {
       `Worker active for ${config.runWindowMinutes} minutes`
     );
 
-    await finished;
+    await new Promise<void>((resolve) => {
+      const check = setInterval(() => {
+        if (shutdownPromise) {
+          clearInterval(check);
+          resolve();
+        }
+      }, 250);
+    });
+
+    await shutdownPromise;
   } catch (error) {
     console.error("Main Bot startup failed:", error);
-
     await shutdown("Startup failure", true);
   }
 }
