@@ -77,10 +77,7 @@ class ApiError extends Error {
 // RESPONSE HELPERS
 // ============================================================
 
-function reply(
-  data: unknown,
-  status = 200
-): Response {
+function reply(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: corsHeaders
@@ -94,10 +91,7 @@ function success(data: unknown): Response {
   });
 }
 
-function failure(
-  message: string,
-  status: number
-): Response {
+function failure(message: string, status: number): Response {
   return reply({
     success: false,
     error: message
@@ -127,29 +121,20 @@ function requiredString(
     typeof value !== "string" ||
     value.length === 0
   ) {
-    throw new ApiError(
-      `Invalid ${name}`,
-      status
-    );
+    throw new ApiError(`Invalid ${name}`, status);
   }
 
   return value;
 }
 
-function safeInteger(
-  value: unknown,
-  name: string
-): number {
+function safeInteger(value: unknown, name: string): number {
   const number = Number(value);
 
   if (
     !Number.isSafeInteger(number) ||
     number < 1
   ) {
-    throw new ApiError(
-      `Invalid ${name}`,
-      401
-    );
+    throw new ApiError(`Invalid ${name}`, 401);
   }
 
   return number;
@@ -172,14 +157,15 @@ function isValidSha(value: string): boolean {
 // ============================================================
 
 function getSupabaseClient() {
-  const supabaseUrl =
-    Deno.env.get("SUPABASE_URL");
+  const supabaseUrl = Deno.env.get("SUPABASE_URL");
 
-  let secretKey =
-    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+  let secretKey = Deno.env.get(
+    "SUPABASE_SERVICE_ROLE_KEY"
+  );
 
-  const secretKeysRaw =
-    Deno.env.get("SUPABASE_SECRET_KEYS");
+  const secretKeysRaw = Deno.env.get(
+    "SUPABASE_SECRET_KEYS"
+  );
 
   if (secretKeysRaw) {
     try {
@@ -368,26 +354,11 @@ async function verifyRepository(
         "verification_status"
       ].join(",")
     )
-    .eq(
-      "github_repository_id",
-      identity.repositoryId
-    )
-    .eq(
-      "github_owner_id",
-      identity.ownerId
-    )
-    .eq(
-      "full_name",
-      identity.repository
-    )
-    .eq(
-      "worker_role",
-      "main_bot"
-    )
-    .eq(
-      "verification_status",
-      "verified"
-    )
+    .eq("github_repository_id", identity.repositoryId)
+    .eq("github_owner_id", identity.ownerId)
+    .eq("full_name", identity.repository)
+    .eq("worker_role", "main_bot")
+    .eq("verification_status", "verified")
     .maybeSingle();
 
   if (error) throw error;
@@ -455,18 +426,9 @@ async function verifyRun(
         "worker_instance_id"
       ].join(",")
     )
-    .eq(
-      "github_repository_id",
-      identity.repositoryId
-    )
-    .eq(
-      "github_run_id",
-      identity.runId
-    )
-    .eq(
-      "github_run_attempt",
-      identity.runAttempt
-    )
+    .eq("github_repository_id", identity.repositoryId)
+    .eq("github_run_id", identity.runId)
+    .eq("github_run_attempt", identity.runAttempt)
     .maybeSingle();
 
   if (error) throw error;
@@ -479,12 +441,9 @@ async function verifyRun(
   }
 
   if (
-    Number(run.github_repository_id) !==
-      identity.repositoryId ||
-    Number(run.github_run_id) !==
-      identity.runId ||
-    Number(run.github_run_attempt) !==
-      identity.runAttempt ||
+    Number(run.github_repository_id) !== identity.repositoryId ||
+    Number(run.github_run_id) !== identity.runId ||
+    Number(run.github_run_attempt) !== identity.runAttempt ||
     run.worker_role !== "main_bot" ||
     run.commit_sha !== identity.sha ||
     run.branch_name !== repo.default_branch ||
@@ -586,17 +545,13 @@ async function getEncryptionKey(): Promise<CryptoKey> {
   return crypto.subtle.importKey(
     "raw",
     bytes,
-    {
-      name: "AES-GCM"
-    },
+    { name: "AES-GCM" },
     false,
     ["encrypt", "decrypt"]
   );
 }
 
-function decodeBase64(
-  value: string
-): Uint8Array {
+function decodeBase64(value: string): Uint8Array {
   const binary = atob(value);
 
   return Uint8Array.from(
@@ -605,9 +560,7 @@ function decodeBase64(
   );
 }
 
-function encodeBase64(
-  value: Uint8Array
-): string {
+function encodeBase64(value: Uint8Array): string {
   let binary = "";
 
   for (const byte of value) {
@@ -738,26 +691,11 @@ async function getAuthSnapshot(
       .select(
         "record_type,key_type,key_id,ciphertext,iv,auth_tag"
       )
-      .eq(
-        "session_id",
-        session.session_id
-      )
-      .order(
-        "record_type",
-        { ascending: true }
-      )
-      .order(
-        "key_type",
-        { ascending: true }
-      )
-      .order(
-        "key_id",
-        { ascending: true }
-      )
-      .range(
-        offset,
-        offset + PAGE_SIZE - 1
-      );
+      .eq("session_id", session.session_id)
+      .order("record_type", { ascending: true })
+      .order("key_type", { ascending: true })
+      .order("key_id", { ascending: true })
+      .range(offset, offset + PAGE_SIZE - 1);
 
     if (error) throw error;
 
@@ -887,7 +825,6 @@ async function writeAuthRecords(
       );
     }
 
-    // Never permit deletion of the main credentials record.
     if (
       record.record_type === "creds" &&
       record.value === null
@@ -913,9 +850,7 @@ async function writeAuthRecords(
       );
     }
 
-    const encrypted = await encryptRecord(
-      record.value
-    );
+    const encrypted = await encryptRecord(record.value);
 
     upserts.push({
       session_id: session.session_id,
@@ -929,7 +864,6 @@ async function writeAuthRecords(
     });
   }
 
-  // Save encrypted records.
   if (upserts.length > 0) {
     const { error } = await db
       .from("jarvis_auth_state")
@@ -944,28 +878,14 @@ async function writeAuthRecords(
     if (error) throw error;
   }
 
-  // Delete Signal / encryption keys only.
-  // Credentials are never deleted here.
   for (const record of deletions) {
     const { error } = await db
       .from("jarvis_auth_state")
       .delete()
-      .eq(
-        "session_id",
-        session.session_id
-      )
-      .eq(
-        "record_type",
-        "key"
-      )
-      .eq(
-        "key_type",
-        record.key_type
-      )
-      .eq(
-        "key_id",
-        record.key_id
-      );
+      .eq("session_id", session.session_id)
+      .eq("record_type", "key")
+      .eq("key_type", record.key_type)
+      .eq("key_id", record.key_id);
 
     if (error) throw error;
   }
@@ -979,10 +899,7 @@ async function writeAuthRecords(
       updated_at: savedAt
     })
     .eq("id", 1)
-    .eq(
-      "session_id",
-      session.session_id
-    );
+    .eq("session_id", session.session_id);
 
   if (updateError) throw updateError;
 
@@ -1000,14 +917,13 @@ async function handleHeartbeat(
   db: ReturnType<typeof createClient>,
   identity: GitHubIdentity
 ) {
-  const { data: renewed, error } =
-    await db.rpc(
-      "jarvis_renew_main_worker_lease",
-      {
-        p_worker_id: identity.workerId,
-        p_lease_seconds: LEASE_SECONDS
-      }
-    );
+  const { data: renewed, error } = await db.rpc(
+    "jarvis_renew_main_worker_lease",
+    {
+      p_worker_id: identity.workerId,
+      p_lease_seconds: LEASE_SECONDS
+    }
+  );
 
   if (error) throw error;
 
@@ -1043,8 +959,7 @@ async function handleHeartbeat(
 
   return {
     renewed: true,
-    stop_requested:
-      control.stop_requested === true
+    stop_requested: control.stop_requested === true
   };
 }
 
@@ -1143,8 +1058,6 @@ async function releaseWorker(
       ? "error"
       : "idle";
 
-  // The caller must own the exact active run.
-  // Expired leases may still be released by their owner.
   await verifyLease(
     db,
     run,
@@ -1152,14 +1065,13 @@ async function releaseWorker(
     true
   );
 
-  const { data: released, error } =
-    await db.rpc(
-      "jarvis_release_main_worker_lease",
-      {
-        p_worker_id: identity.workerId,
-        p_final_status: finalStatus
-      }
-    );
+  const { data: released, error } = await db.rpc(
+    "jarvis_release_main_worker_lease",
+    {
+      p_worker_id: identity.workerId,
+      p_final_status: finalStatus
+    }
+  );
 
   if (error) throw error;
 
@@ -1184,11 +1096,7 @@ async function releaseWorker(
     .eq("id", run.id)
     .eq("worker_instance_id", identity.workerId);
 
-  if (runError) {
-    // Lease is already released. Report the history
-    // update failure without trying to release again.
-    throw runError;
-  }
+  if (runError) throw runError;
 
   return {
     released: true,
@@ -1198,8 +1106,6 @@ async function releaseWorker(
 
 // ============================================================
 // SAFE SETTINGS
-// Only explicitly approved non-secret settings are returned.
-// Add new keys here after reviewing their contents.
 // ============================================================
 
 const SAFE_SETTING_KEYS = new Set([
@@ -1223,35 +1129,84 @@ async function getSafeSettings(
   if (error) throw error;
 
   return (data ?? []).filter(
-    row =>
-      SAFE_SETTING_KEYS.has(row.setting_key)
+    row => SAFE_SETTING_KEYS.has(row.setting_key)
   );
 }
 
 // ============================================================
-// REQUEST BODY
+// REQUEST BODY - STRICT SIZE LIMIT
 // ============================================================
 
 async function readRequestBody(
   req: Request
 ): Promise<Record<string, unknown>> {
-  const contentLength =
-    Number(req.headers.get("content-length") ?? "0");
+  const contentLengthHeader =
+    req.headers.get("content-length");
 
-  if (
-    Number.isFinite(contentLength) &&
-    contentLength > MAX_REQUEST_BYTES
-  ) {
+  if (contentLengthHeader !== null) {
+    if (!/^\d+$/.test(contentLengthHeader)) {
+      throw new ApiError(
+        "Invalid Content-Length header",
+        400
+      );
+    }
+
+    if (Number(contentLengthHeader) > MAX_REQUEST_BYTES) {
+      throw new ApiError(
+        "Request body is too large",
+        413
+      );
+    }
+  }
+
+  if (!req.body) {
     throw new ApiError(
-      "Request body is too large",
-      413
+      "Request body is missing",
+      400
     );
+  }
+
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+
+      if (done) break;
+
+      totalBytes += value.byteLength;
+
+      if (totalBytes > MAX_REQUEST_BYTES) {
+        await reader.cancel();
+
+        throw new ApiError(
+          "Request body is too large",
+          413
+        );
+      }
+
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const bytes = new Uint8Array(totalBytes);
+  let offset = 0;
+
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
   }
 
   let body: unknown;
 
   try {
-    body = await req.json();
+    body = JSON.parse(
+      new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+    );
   } catch {
     throw new ApiError(
       "Invalid JSON request body",
@@ -1290,8 +1245,7 @@ Deno.serve(async (req: Request) => {
 
   try {
     // 1. Verify GitHub OIDC identity.
-    const identity =
-      await verifyGitHubIdentity(req);
+    const identity = await verifyGitHubIdentity(req);
 
     // 2. Create server-side Supabase client.
     const db = getSupabaseClient();
@@ -1309,7 +1263,7 @@ Deno.serve(async (req: Request) => {
       repo
     );
 
-    // 5. Read action.
+    // 5. Read and validate bounded request body.
     const body = await readRequestBody(req);
 
     const action = requiredString(
@@ -1328,15 +1282,14 @@ Deno.serve(async (req: Request) => {
     ];
 
     if (!allowedActions.includes(action)) {
-      return failure(
+      throw new ApiError(
         "Unknown worker action",
         400
       );
     }
 
     // 6. Verify active lease.
-    // Release is the only action allowed to run
-    // after the matching lease has expired.
+    // Release is the only action allowed after expiry.
     if (action !== "release") {
       await verifyLease(
         db,
@@ -1362,10 +1315,7 @@ Deno.serve(async (req: Request) => {
       if (error) throw error;
     }
 
-    // ========================================================
     // ACTION: HEARTBEAT
-    // ========================================================
-
     if (action === "heartbeat") {
       const result = await handleHeartbeat(
         db,
@@ -1375,10 +1325,7 @@ Deno.serve(async (req: Request) => {
       return success(result);
     }
 
-    // ========================================================
     // ACTION: RELEASE
-    // ========================================================
-
     if (action === "release") {
       const result = await releaseWorker(
         db,
@@ -1390,10 +1337,7 @@ Deno.serve(async (req: Request) => {
       return success(result);
     }
 
-    // ========================================================
     // ACTION: SESSION STATUS
-    // ========================================================
-
     if (action === "session_status") {
       const result = await updateSessionStatus(
         db,
@@ -1403,20 +1347,14 @@ Deno.serve(async (req: Request) => {
       return success(result);
     }
 
-    // ========================================================
     // ACTION: AUTH SNAPSHOT
-    // ========================================================
-
     if (action === "auth_snapshot") {
       const result = await getAuthSnapshot(db);
 
       return success(result);
     }
 
-    // ========================================================
     // ACTION: AUTH WRITE
-    // ========================================================
-
     if (action === "auth_write") {
       const result = await writeAuthRecords(
         db,
@@ -1426,17 +1364,14 @@ Deno.serve(async (req: Request) => {
       return success(result);
     }
 
-    // ========================================================
     // ACTION: GET SETTINGS
-    // ========================================================
-
     if (action === "get_settings") {
       const result = await getSafeSettings(db);
 
       return success(result);
     }
 
-    return failure(
+    throw new ApiError(
       "Unsupported worker action",
       400
     );
