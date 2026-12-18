@@ -1,0 +1,111 @@
+
+name: JARVIS Main Bot
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: jarvis-main-bot-${{ github.repository_id }}
+  cancel-in-progress: false
+
+jobs:
+  run-main-bot:
+    name: Authorize and Run JARVIS
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Request GitHub OIDC token
+        id: oidc
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TOKEN_URL="${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=jarvis-main-bot"
+
+          OIDC_TOKEN="$(
+            curl --fail --silent --show-error \
+              -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+              "$TOKEN_URL" | jq -er '.value'
+          )"
+
+          if [ -z "$OIDC_TOKEN" ]; then
+            echo "Could not obtain GitHub OIDC token."
+            exit 1
+          fi
+
+          echo "::add-mask::$OIDC_TOKEN"
+          echo "token=$OIDC_TOKEN" >> "$GITHUB_OUTPUT"
+
+      - name: Authorize GitHub Worker with Supabase
+        id: authorize
+        shell: bash
+        env:
+          OIDC_TOKEN: ${{ steps.oidc.outputs.token }}
+          AUTHORIZE_URL: https://dxuadwvmidvjsofoetqq.supabase.co/functions/v1/authorize-github-worker
+        run: |
+          set -euo pipefail
+
+          RESPONSE="$(
+            curl --fail-with-body --silent --show-error \
+              --request POST \
+              --url "$AUTHORIZE_URL" \
+              --header "Authorization: Bearer $OIDC_TOKEN" \
+              --header "Content-Type: application/json" \
+              --data '{}'
+          )"
+
+          AUTHORIZED="$(echo "$RESPONSE" | jq -er '.authorized')"
+
+          if [ "$AUTHORIZED" != "true" ]; then
+            echo "Supabase authorization was rejected."
+            exit 1
+          fi
+
+          WORKER_ID="$(echo "$RESPONSE" | jq -er '.worker_instance_id')"
+          RUN_ID="$(echo "$RESPONSE" | jq -er '.run_id')"
+
+          if [ -z "$WORKER_ID" ] || [ -z "$RUN_ID" ]; then
+            echo "Authorization response is incomplete."
+            exit 1
+          fi
+
+          echo "::add-mask::$WORKER_ID"
+          echo "::add-mask::$RUN_ID"
+
+          {
+            echo "AUTHORIZED_WORKER_ID=$WORKER_ID"
+            echo "AUTHORIZED_RUN_ID=$RUN_ID"
+          } >> "$GITHUB_ENV"
+
+          echo "Worker authorization successful."
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Main Bot
+        run: npm run build
+
+      - name: Start JARVIS Main Bot
+        env:
+          SUPABASE_URL: https://dxuadwvmidvjsofoetqq.supabase.co
+          AUTHORIZE_URL: https://dxuadwvmidvjsofoetqq.supabase.co/functions/v1/authorize-github-worker
+          MAIN_WORKER_API_URL: https://dxuadwvmidvjsofoetqq.supabase.co/functions/v1/main-worker-api
+          RUN_WINDOW_MINUTES: "345"
+          GITHUB_REPOSITORY_ID: ${{ github.repository_id }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: node dist/index.js
