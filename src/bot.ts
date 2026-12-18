@@ -5,9 +5,56 @@ import makeWASocket, {
 } from "@whiskeysockets/baileys";
 
 import { pino } from "pino";
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
 
 import { createAuthState } from "./auth-store.js";
 import { workerApi } from "./worker-api.js";
+
+const STARTUP_IMAGE_PATH = resolve(
+  process.cwd(),
+  "assets",
+  "jarvis-banner.png"
+);
+
+const STARTUP_MESSAGE = `✈︎ 𝐉.𝐀.𝐑.𝐕.𝐒. 𝐈𝐒 𝐂𝐎𝐍𝐍𝐄𝐂𝐓𝐄𝐃....
+━━━━━━━━━━━━━━━━━━━━━━
+> 🤖 *Bot:* \`J.A.R.V.I.S. MD Bot\`
+> 📞 *Number:* \`+94XXXXXXXXX\`
+> 📡 *Status:* \`Online\`
+> 🎛️ *Mode:* \`public\`
+> ◈ *Prefix:* \`[ . ]\`
+> ⏱️ *Uptime:* \`0s\`
+> 💾 *RAM:* \`0 MB\`
+> ⚡ *Speed:* \`0 ms\`
+> 🚀 *Start:* \`.menu\` 
+━━━━━━━━━━━━━━━━━━━━━━
+> ©𝙿𝙾𝚆𝙴𝚁𝙴𝙳 𝙱𝚈  𝑁𝐸𝑋𝑂𝑅𝐴 𝐷𝑒𝑣. </>`;
+
+async function sendStartupNotification(
+  socket: WASocket
+): Promise<void> {
+  const personalJid = socket.user?.id;
+
+  if (!personalJid) {
+    throw new Error(
+      "WhatsApp personal JID is unavailable"
+    );
+  }
+
+  const image = await readFile(
+    STARTUP_IMAGE_PATH
+  );
+
+  await socket.sendMessage(personalJid, {
+    image,
+    caption: STARTUP_MESSAGE
+  });
+
+  console.log(
+    "Startup notification sent to personal WhatsApp chat"
+  );
+}
 
 export async function startBot(
   onDisconnect: (loggedOut: boolean) => void
@@ -43,6 +90,10 @@ export async function startBot(
   let closed = false;
   let stopping = false;
   let saveFailed = false;
+
+  // Prevent duplicate startup notifications
+  // during reconnect events in the same process.
+  let startupNotificationAttempted = false;
 
   let saveQueue = Promise.resolve();
 
@@ -102,6 +153,19 @@ export async function startBot(
 
           onDisconnect(false);
         });
+
+        // Send one image notification per process startup.
+        if (!startupNotificationAttempted) {
+          startupNotificationAttempted = true;
+
+          void sendStartupNotification(socket)
+            .catch(error => {
+              console.error(
+                "Startup notification failed:",
+                error
+              );
+            });
+        }
       }
 
       if (
@@ -166,8 +230,7 @@ export async function startBot(
             continue;
           }
 
-          // This existing handler processes private
-          // messages only.
+          // Process private messages only.
           if (
             message.key.remoteJid?.endsWith(
               "@g.us"
