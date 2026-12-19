@@ -1,9 +1,25 @@
+
 import type {
   WASocket,
   WAMessage
 } from "@whiskeysockets/baileys";
 
 import { Buffer } from "node:buffer";
+import { lookup } from "node:dns/promises";
+import { createReadStream, createWriteStream } from "node:fs";
+import {
+  mkdtemp,
+  readdir,
+  rm,
+  stat,
+  statfs
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { spawn } from "node:child_process";
+import { isIP } from "node:net";
 
 import type {
   CommandContext,
@@ -25,7 +41,16 @@ import {
 const MAX_RESULTS = 8;
 const MAX_QUALITIES = 6;
 const STATE_TTL = 10 * 60 * 1000;
-const MAX_REVIEW_FILE_BYTES = 100 * 1024 * 1024;
+
+const GIB = 1024 ** 3;
+
+const MAX_SOURCE_BYTES = 8 * GIB;
+const SINGLE_FILE_LIMIT = 1.99 * GIB;
+const TARGET_PART_BYTES = 1.6 * GIB;
+
+const MIN_FREE_DISK_BYTES = 512 * 1024 * 1024;
+const DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
+const MAX_SPLIT_ATTEMPTS = 8;
 
 type Movie = {
   title: string;
@@ -38,6 +63,21 @@ type Movie = {
 
 type MovieInfo = NonNullable<CineSubzInfoResponse["data"]>;
 
+type PreparedPart = {
+  path: string;
+  name: string;
+  size: number;
+};
+
+type PreparedDelivery = {
+  directory: string;
+  qualityUrl: string;
+  parts: PreparedPart[];
+  sentParts: number;
+  totalBytes: number;
+  mimetype: string;
+};
+
 type PendingState = {
   replyTo: string;
   expiresAt: number;
@@ -45,12 +85,21 @@ type PendingState = {
   movies?: Movie[];
   selectedMovie?: Movie;
   info?: MovieInfo;
+  prepared?: PreparedDelivery;
 };
 
 type DownloadAsset = {
   url: string;
   name: string;
   size?: string;
+};
+
+type ProbeResult = {
+  format: {
+    format_name?: string;
+    duration?: string;
+    size?: string;
+  };
 };
 
 const pending = new Map<string, PendingState>();
@@ -63,17 +112,24 @@ function cleanExpiredStates(): void {
   const now = Date.now();
 
   for (const [key, state] of pending.entries()) {
-    if (state.expiresAt <= now) pending.delete(key);
+    if (state.expiresAt <= now) {
+      // Runner temporary storage is automatically removed when
+      // the GitHub Actions job finishes.
+      pending.delete(key);
+    }
   }
 }
 
 function isCineSubzUrl(value: string): boolean {
   try {
     const url = new URL(value);
+
     return (
       url.protocol === "https:" &&
-      (url.hostname === "cinesubz.net" ||
-        url.hostname.endsWith(".cinesubz.net")) &&
+      (
+        url.hostname === "cinesubz.net" ||
+        url.hostname.endsWith(".cinesubz.net")
+      ) &&
       !url.username &&
       !url.password
     );
@@ -83,9 +139,11 @@ function isCineSubzUrl(value: string): boolean {
 }
 
 function getQuotedMessageId(message: WAMessage): string | undefined {
-  return message.message?.extendedTextMessage?.contextInfo?.stanzaId
-    ?? message.message?.imageMessage?.contextInfo?.stanzaId
-    ?? undefined;
+  return (
+    message.message?.extendedTextMessage?.contextInfo?.stanzaId ??
+    message.message?.imageMessage?.contextInfo?.stanzaId ??
+    undefined
+  );
 }
 
 function getText(message: WAMessage): string {
@@ -97,9 +155,10 @@ function getText(message: WAMessage): string {
 }
 
 function extractYear(movie: Movie, info?: MovieInfo): string {
-  const infoYear = info?.year;
-  if (infoYear) return String(infoYear);
+  if (info?.year) return String(info.year);
+
   const match = movie.title.match(/\b(?:19|20)\d{2}\b/);
+
   return match?.[0] ?? "N/A";
 }
 
@@ -120,9 +179,17 @@ function formatMovieResults(movies: Movie[]): string {
 
 function formatMovieInfo(movie: Movie, info: MovieInfo): string {
   const qualities = (info.downloadLinks ?? []).slice(0, MAX_QUALITIES);
+
   const genres = info.genres?.slice(0, 8).join(", ") || "N/A";
-  const rating = info.imdbRating ?? info.rating ?? movie.rating ?? "N/A";
+
+  const rating =
+    info.imdbRating ??
+    info.rating ??
+    movie.rating ??
+    "N/A";
+
   const votes = info.imdbVotes ?? info.votes ?? "N/A";
+
   const description = (info.description || "No synopsis available.")
     .replace(/\s+/g, " ")
     .slice(0, 240);
@@ -150,14 +217,18 @@ function formatMovieInfo(movie: Movie, info: MovieInfo): string {
     "> ©𝙿𝙾𝚆𝙴𝚁𝙴𝙳 𝙱𝚈  𝑁𝐸𝑋𝑂𝑅𝐴 𝐷𝑒𝑣. </>"
   ];
 
-  // WhatsApp image captions have a strict practical size limit.
   let caption = lines.join("\n");
+
   if (caption.length > 1000) {
-    const shortened = description.slice(0, 110);
     const index = lines.indexOf(description);
-    if (index >= 0) lines[index] = `${shortened}…`;
+
+    if (index >= 0) {
+      lines[index] = `${description.slice(0, 110)}…`;
+    }
+
     caption = lines.join("\n");
   }
+
   return caption.slice(0, 1024);
 }
 
@@ -188,7 +259,22 @@ function validateMovieInfo(result: CineSubzInfoResponse): MovieInfo {
     )
     .slice(0, MAX_QUALITIES);
 
-  return { ...result.data, downloadLinks };
+  return {
+    ...result.data,
+    downloadLinks
+  };
+}
+
+function sanitizeFilename(value: string): string {
+  const base = path.basename(value);
+
+  const cleaned = base
+    .replace(/[\/\\]/g, "_")
+    .replace(/[^\p{L}\p{N}._ -]/gu, "_")
+    .replace(/^\.+/, "")
+    .slice(0, 120);
+
+  return cleaned || "NEXORA-Movie-Review";
 }
 
 function getDirectDownloadAsset(
@@ -209,64 +295,562 @@ function getDirectDownloadAsset(
   }
 
   const url = new URL(direct.url);
-  const trustedHost =
-    url.hostname.endsWith(".r2.dev") ||
-    url.hostname === "r2.dev" ||
-    url.hostname.endsWith(".r2.cloudflarestorage.com");
 
-  if (url.protocol !== "https:" || !trustedHost || url.username || url.password) {
-    throw new Error("The review file URL is not from an approved storage host");
+  // The old R2-only hostname restriction is intentionally removed.
+  // HTTPS, credentials, DNS and public-IP validation remain required.
+  if (
+    url.protocol !== "https:" ||
+    !url.hostname ||
+    url.username ||
+    url.password
+  ) {
+    throw new Error("Invalid review file URL");
   }
-
-  const rawName = result.data.name || "NEXORA-Movie-Review.pdf";
-  const name = rawName
-    .replace(/[\/\\]/g, "_")
-    .replace(/[^\p{L}\p{N}._ -]/gu, "_")
-    .slice(0, 120);
 
   return {
     url: url.toString(),
-    name,
+    name: sanitizeFilename(
+      result.data.name || "NEXORA-Movie-Review"
+    ),
     size: result.data.size
   };
 }
 
-async function downloadReviewFile(asset: DownloadAsset): Promise<{
-  data: Buffer;
-  mimetype: string;
+function isPublicIp(address: string): boolean {
+  const version = isIP(address);
+
+  if (version === 4) {
+    const parts = address.split(".").map(Number);
+
+    if (parts.length !== 4 || parts.some(x => x < 0 || x > 255)) {
+      return false;
+    }
+
+    const [a, b, c] = parts;
+
+    if (a === undefined || b === undefined || c === undefined) {
+      return false;
+    }
+
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      a >= 224 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 192 && b === 0) ||
+      (a === 192 && b === 2) ||
+      (a === 198 && (b === 18 || b === 19)) ||
+      (a === 198 && b === 51 && c === 100) ||
+      (a === 203 && b === 0 && c === 113)
+    ) {
+      return false;
+    }
+
+    return true;
+  }
+
+  if (version === 6) {
+    const normalized = address.toLowerCase();
+
+    // Only accept globally routable IPv6 addresses.
+    // Reject loopback, link-local, unique-local and mapped IPv4.
+    return (
+      normalized.startsWith("2") ||
+      normalized.startsWith("3")
+    ) && !normalized.startsWith("2001:db8:");
+  }
+
+  return false;
+}
+
+async function validatePublicHttpsUrl(value: string): Promise<URL> {
+  const url = new URL(value);
+
+  if (
+    url.protocol !== "https:" ||
+    !url.hostname ||
+    url.username ||
+    url.password
+  ) {
+    throw new Error("Only public HTTPS download URLs are accepted");
+  }
+
+  let addresses: Array<{ address: string; family: number }>;
+
+  if (isIP(url.hostname)) {
+    addresses = [{
+      address: url.hostname,
+      family: isIP(url.hostname)
+    }];
+  } else {
+    addresses = await lookup(url.hostname, {
+      all: true,
+      verbatim: true
+    });
+  }
+
+  if (addresses.length === 0) {
+    throw new Error("Download hostname did not resolve");
+  }
+
+  if (addresses.some(item => !isPublicIp(item.address))) {
+    throw new Error("Download hostname resolved to a non-public address");
+  }
+
+  return url;
+}
+
+async function checkFreeDisk(requiredBytes: number): Promise<void> {
+  const info = await statfs(tmpdir());
+
+  const freeBytes = Number(info.bavail) * Number(info.bsize);
+
+  if (freeBytes < requiredBytes + MIN_FREE_DISK_BYTES) {
+    throw new Error(
+      "Not enough temporary disk space for this review file"
+    );
+  }
+}
+
+async function downloadReviewFile(
+  asset: DownloadAsset,
+  directory: string
+): Promise<{
+  filePath: string;
+  size: number;
 }> {
-  const response = await fetch(asset.url, {
+  const url = await validatePublicHttpsUrl(asset.url);
+
+  const response = await fetch(url, {
     method: "GET",
     redirect: "error",
-    signal: AbortSignal.timeout(120_000),
+    signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
     cache: "no-store"
   });
 
   if (!response.ok) {
-    throw new Error(`Review file server returned HTTP ${response.status}`);
+    throw new Error(
+      `Review file server returned HTTP ${response.status}`
+    );
   }
 
-  const declaredSize = Number(response.headers.get("content-length") || "0");
-  if (declaredSize > MAX_REVIEW_FILE_BYTES) {
-    throw new Error("Review file is larger than the 100 MB delivery limit");
+  if (!response.body) {
+    throw new Error("Review file response has no body");
   }
 
-  const data = Buffer.from(await response.arrayBuffer());
-  if (data.length === 0) throw new Error("The review file is empty");
-  if (data.length > MAX_REVIEW_FILE_BYTES) {
-    throw new Error("Review file is larger than the 100 MB delivery limit");
+  const declaredSize = Number(
+    response.headers.get("content-length") || "0"
+  );
+
+  if (
+    declaredSize > MAX_SOURCE_BYTES ||
+    declaredSize < 0
+  ) {
+    throw new Error("Review file exceeds the configured size limit");
   }
 
-  const contentType = response.headers.get("content-type")
-    ?.split(";")[0]
-    ?.trim();
+  if (declaredSize > 0) {
+    await checkFreeDisk(declaredSize * 2);
+  } else {
+    await checkFreeDisk(2 * GIB);
+  }
 
-  const mimetype =
-    contentType && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(contentType)
-      ? contentType
-      : "application/octet-stream";
+  const filePath = path.join(directory, "source.download");
 
-  return { data, mimetype };
+  let receivedBytes = 0;
+
+  const limiter = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      receivedBytes += chunk.length;
+
+      if (receivedBytes > MAX_SOURCE_BYTES) {
+        callback(new Error("Review file exceeds the configured size limit"));
+        return;
+      }
+
+      callback(null, chunk);
+    }
+  });
+
+  try {
+    const stream = Readable.fromWeb(
+      response.body as import("node:stream/web").ReadableStream<Uint8Array>
+    );
+
+    await pipeline(
+      stream,
+      limiter,
+      createWriteStream(filePath, { flags: "wx" })
+    );
+  } catch (error) {
+    await rm(filePath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+
+  if (receivedBytes === 0) {
+    throw new Error("The review file is empty");
+  }
+
+  const fileStat = await stat(filePath);
+
+  if (fileStat.size !== receivedBytes) {
+    throw new Error("Downloaded file size verification failed");
+  }
+
+  return {
+    filePath,
+    size: fileStat.size
+  };
+}
+
+function runProcess(
+  command: string,
+  args: string[]
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+
+    let stdout = "";
+    let stderr = "";
+
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+
+    child.stdout.on("data", chunk => {
+      stdout += String(chunk);
+
+      if (stdout.length > 2 * 1024 * 1024) {
+        child.kill();
+        reject(new Error(`${command} output exceeded its limit`));
+      }
+    });
+
+    child.stderr.on("data", chunk => {
+      stderr += String(chunk);
+
+      if (stderr.length > 12_000) {
+        stderr = stderr.slice(-12_000);
+      }
+    });
+
+    child.once("error", reject);
+
+    child.once("close", code => {
+      if (code === 0) {
+        resolve({ stdout, stderr });
+      } else {
+        reject(
+          new Error(
+            `${command} failed (${code}): ${stderr.slice(-2000)}`
+          )
+        );
+      }
+    });
+  });
+}
+
+async function probeMedia(filePath: string): Promise<{
+  extension: ".mp4" | ".mkv";
+  mimetype: string;
+  duration: number;
+}> {
+  const result = await runProcess("ffprobe", [
+    "-v", "error",
+    "-show_entries", "format=format_name,duration",
+    "-of", "json",
+    filePath
+  ]);
+
+  const probe = JSON.parse(result.stdout) as ProbeResult;
+
+  const format = probe.format?.format_name || "";
+  const duration = Number(probe.format?.duration || "0");
+
+  if (!Number.isFinite(duration) || duration <= 0) {
+    throw new Error("Invalid video duration");
+  }
+
+  if (format.includes("matroska")) {
+    return {
+      extension: ".mkv",
+      mimetype: "video/x-matroska",
+      duration
+    };
+  }
+
+  if (format.includes("mp4") || format.includes("mov")) {
+    return {
+      extension: ".mp4",
+      mimetype: "video/mp4",
+      duration
+    };
+  }
+
+  throw new Error("Only MP4 and MKV review videos are supported");
+}
+
+function makePartName(
+  baseName: string,
+  index: number,
+  total: number,
+  extension: string
+): string {
+  return `${baseName}.part-${String(index).padStart(2, "0")}-of-${String(total).padStart(2, "0")}${extension}`;
+}
+
+async function splitReviewFile(
+  sourcePath: string,
+  directory: string,
+  originalName: string
+): Promise<{
+  parts: PreparedPart[];
+  mimetype: string;
+}> {
+  const sourceStat = await stat(sourcePath);
+  const media = await probeMedia(sourcePath);
+
+  const baseName = sanitizeFilename(
+    path.parse(originalName).name
+  );
+
+  if (sourceStat.size <= SINGLE_FILE_LIMIT) {
+    const finalPath = path.join(
+      directory,
+      `${baseName}${media.extension}`
+    );
+
+    await import("node:fs/promises").then(fs =>
+      fs.rename(sourcePath, finalPath)
+    );
+
+    return {
+      parts: [{
+        path: finalPath,
+        name: `${baseName}${media.extension}`,
+        size: sourceStat.size
+      }],
+      mimetype: media.mimetype
+    };
+  }
+
+  let partCount =
+    sourceStat.size <= 3 * GIB
+      ? 2
+      : Math.ceil(sourceStat.size / TARGET_PART_BYTES);
+
+  for (
+    let attempt = 0;
+    attempt < MAX_SPLIT_ATTEMPTS;
+    attempt++
+  ) {
+    const outputDirectory = path.join(
+      directory,
+      `split-${attempt}`
+    );
+
+    await rm(outputDirectory, {
+      recursive: true,
+      force: true
+    });
+
+    await mkdtemp(
+      path.join(directory, "prepare-")
+    ).catch(() => undefined);
+
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(outputDirectory, { recursive: true });
+
+    const outputPattern = path.join(
+      outputDirectory,
+      `part-%03d${media.extension}`
+    );
+
+    await runProcess("ffmpeg", [
+      "-hide_banner",
+      "-loglevel", "error",
+      "-y",
+      "-i", sourcePath,
+      "-map", "0",
+      "-c", "copy",
+      "-f", "segment",
+      "-segment_time", String(media.duration / partCount),
+      "-reset_timestamps", "1",
+      "-segment_format",
+      media.extension === ".mp4" ? "mp4" : "matroska",
+      outputPattern
+    ]);
+
+    const names = (await readdir(outputDirectory))
+      .filter(name => name.endsWith(media.extension))
+      .sort();
+
+    if (names.length < 2) {
+      throw new Error("FFmpeg did not create multiple video parts");
+    }
+
+    const parts: PreparedPart[] = [];
+
+    for (let index = 0; index < names.length; index++) {
+      const filename = names[index];
+
+      if (!filename) continue;
+
+      const filePath = path.join(outputDirectory, filename);
+      const fileStat = await stat(filePath);
+
+      parts.push({
+        path: filePath,
+        name: makePartName(
+          baseName,
+          index + 1,
+          names.length,
+          media.extension
+        ),
+        size: fileStat.size
+      });
+    }
+
+    const oversized = parts.some(
+      part => part.size > TARGET_PART_BYTES
+    );
+
+    if (!oversized) {
+      return {
+        parts,
+        mimetype: media.mimetype
+      };
+    }
+
+    // Keyframe boundaries can make segment sizes uneven.
+    // Increase the number of parts and try again.
+    partCount = Math.max(partCount + 1, Math.ceil(
+      sourceStat.size / TARGET_PART_BYTES
+    ));
+  }
+
+  throw new Error(
+    "Could not split the review video into acceptable file sizes"
+  );
+}
+
+async function prepareDelivery(
+  asset: DownloadAsset,
+  qualityUrl: string
+): Promise<PreparedDelivery> {
+  const directory = await mkdtemp(
+    path.join(tmpdir(), "nexora-review-")
+  );
+
+  try {
+    const downloaded = await downloadReviewFile(asset, directory);
+
+    const prepared = await splitReviewFile(
+      downloaded.filePath,
+      directory,
+      asset.name
+    );
+
+    const totalBytes = prepared.parts.reduce(
+      (total, part) => total + part.size,
+      0
+    );
+
+    return {
+      directory,
+      qualityUrl,
+      parts: prepared.parts,
+      sentParts: 0,
+      totalBytes,
+      mimetype: prepared.mimetype
+    };
+  } catch (error) {
+    await rm(directory, {
+      recursive: true,
+      force: true
+    }).catch(() => undefined);
+
+    throw error;
+  }
+}
+
+async function cleanupPrepared(
+  prepared: PreparedDelivery
+): Promise<void> {
+  await rm(prepared.directory, {
+    recursive: true,
+    force: true
+  });
+}
+
+function formatBytes(bytes: number): string {
+  return `${(bytes / GIB).toFixed(2)} GB`;
+}
+
+async function sendPreparedParts(
+  socket: WASocket,
+  jid: string,
+  message: WAMessage,
+  movie: Movie,
+  qualityInfo: string,
+  prepared: PreparedDelivery
+): Promise<void> {
+  for (
+    let index = prepared.sentParts;
+    index < prepared.parts.length;
+    index++
+  ) {
+    const part = prepared.parts[index];
+
+    if (!part) {
+      throw new Error("Prepared review part is missing");
+    }
+
+    const fileStat = await stat(part.path);
+
+    if (fileStat.size !== part.size || fileStat.size === 0) {
+      throw new Error("Prepared review part failed size verification");
+    }
+
+    const caption = [
+      "「𝑁𝐸𝑋𝑂𝑅𝐴 𝑀𝑂𝑉𝐼𝐸 𝑅𝐸𝑉𝐼𝐸𝑊」",
+      "",
+      `🎬 ${movie.title}`,
+      `🎥 ${qualityInfo}`,
+      `📦 ${formatBytes(part.size)}`,
+      `📁 Part ${index + 1}/${prepared.parts.length}`,
+      "",
+      "> ©𝙿𝙾𝚆𝙴𝚁𝙴𝙳 𝙱𝚈  𝑁𝐸𝑋𝑂𝑅𝐴 𝐷𝑒𝑣. </>"
+    ].join("\n");
+
+    const sent = await socket.sendMessage(
+      jid,
+      {
+        document: {
+          stream: createReadStream(part.path)
+        },
+        mimetype: prepared.mimetype,
+        fileName: part.name,
+        caption
+      },
+      { quoted: message }
+    );
+
+    if (!sent?.key?.id) {
+      throw new Error(
+        `WhatsApp did not confirm message ${index + 1}`
+      );
+    }
+
+    // Remember successful parts so a retry in the same
+    // workflow run does not intentionally resend them.
+    prepared.sentParts = index + 1;
+  }
 }
 
 async function sendPosterDetails(
@@ -282,7 +866,12 @@ async function sendPosterDetails(
   if (imageUrl) {
     try {
       const parsed = new URL(imageUrl);
-      if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+
+      if (
+        parsed.protocol !== "https:" ||
+        parsed.username ||
+        parsed.password
+      ) {
         throw new Error("Invalid poster URL");
       }
 
@@ -292,12 +881,20 @@ async function sendPosterDetails(
         cache: "no-store"
       });
 
-      if (!response.ok) throw new Error("Poster image unavailable");
+      if (!response.ok) {
+        throw new Error("Poster image unavailable");
+      }
 
-      const length = Number(response.headers.get("content-length") || "0");
-      if (length > 8 * 1024 * 1024) throw new Error("Poster image too large");
+      const length = Number(
+        response.headers.get("content-length") || "0"
+      );
+
+      if (length > 8 * 1024 * 1024) {
+        throw new Error("Poster image too large");
+      }
 
       const image = Buffer.from(await response.arrayBuffer());
+
       if (!image.length || image.length > 8 * 1024 * 1024) {
         throw new Error("Invalid poster image size");
       }
@@ -310,7 +907,10 @@ async function sendPosterDetails(
 
       if (sent?.key?.id) return sent;
     } catch (error) {
-      console.warn("CineSubz poster could not be loaded:", error);
+      console.warn(
+        "CineSubz poster could not be loaded:",
+        error
+      );
     }
   }
 
@@ -323,6 +923,7 @@ async function sendPosterDetails(
   if (!sent?.key?.id) {
     throw new Error("Could not register movie review details message");
   }
+
   return sent;
 }
 
@@ -341,10 +942,12 @@ export const cinesubzCommand: CommandHandler = async ({
       { text: "🎬 Usage: .cinesubz <movie name>" },
       { quoted: message }
     );
+
     return;
   }
 
   cleanExpiredStates();
+
   const key = stateKey(jid, sender);
 
   try {
@@ -353,11 +956,13 @@ export const cinesubzCommand: CommandHandler = async ({
 
     if (movies.length === 0) {
       pending.delete(key);
+
       await socket.sendMessage(
         jid,
         { text: "❌ No CineSubz review results found." },
         { quoted: message }
       );
+
       return;
     }
 
@@ -379,6 +984,7 @@ export const cinesubzCommand: CommandHandler = async ({
     });
   } catch (error) {
     console.error("CineSubz search failed:", error);
+
     await socket.sendMessage(
       jid,
       { text: "❌ CineSubz search failed. Please try again later." },
@@ -398,24 +1004,42 @@ export async function handleCineSubzReply(
   const key = stateKey(jid, sender);
   const state = pending.get(key);
 
-  if (!state || state.expiresAt <= Date.now()) return false;
+  if (!state || state.expiresAt <= Date.now()) {
+    return false;
+  }
 
   const quotedId = getQuotedMessageId(message);
-  if (!quotedId || quotedId !== state.replyTo) return false;
+
+  if (!quotedId || quotedId !== state.replyTo) {
+    return false;
+  }
 
   const answer = getText(message);
-  if (!/^\d{1,2}$/.test(answer)) return false;
+
+  if (!/^\d{1,2}$/.test(answer)) {
+    return false;
+  }
 
   const selected = Number(answer);
 
   if (state.stage === "results") {
     const movie = state.movies?.[selected - 1];
-    if (!movie || !isCineSubzUrl(movie.url)) return false;
+
+    if (!movie || !isCineSubzUrl(movie.url)) {
+      return false;
+    }
 
     try {
-      const info = validateMovieInfo(await cinesubzInfo(movie.url));
+      const info = validateMovieInfo(
+        await cinesubzInfo(movie.url)
+      );
+
       const sent = await sendPosterDetails(
-        socket, jid, message, movie, info
+        socket,
+        jid,
+        message,
+        movie,
+        info
       );
 
       state.stage = "qualities";
@@ -424,15 +1048,18 @@ export async function handleCineSubzReply(
       state.selectedMovie = movie;
       state.movies = undefined;
       state.expiresAt = Date.now() + STATE_TTL;
+
       pending.set(key, state);
     } catch (error) {
       console.error("CineSubz review details failed:", error);
+
       await socket.sendMessage(
         jid,
         { text: "❌ Could not load the movie review details." },
         { quoted: message }
       );
     }
+
     return true;
   }
 
@@ -440,9 +1067,15 @@ export async function handleCineSubzReply(
     const movie = state.selectedMovie;
     const quality = state.info?.downloadLinks?.[selected - 1];
 
-    if (!movie || !quality || !isCineSubzUrl(quality.link)) return false;
+    if (
+      !movie ||
+      !quality ||
+      !isCineSubzUrl(quality.link)
+    ) {
+      return false;
+    }
 
-    // Lock this user/chat selection before the first await to prevent duplicate sends.
+    // Lock this user's selection before any asynchronous work.
     state.stage = "delivering";
     pending.set(key, state);
 
@@ -459,6 +1092,7 @@ export async function handleCineSubzReply(
       taskId = created.task_id;
 
       const claimed = await claimMovieDeliveryTask(taskId);
+
       if (
         claimed.recipient_jid !== jid ||
         claimed.source_url !== quality.link
@@ -468,31 +1102,56 @@ export async function handleCineSubzReply(
 
       await updateMovieDeliveryTask(taskId, "sending");
 
-      const resolved = await cinesubzDownload(quality.link);
-      const asset = getDirectDownloadAsset(resolved);
-      const file = await downloadReviewFile(asset);
+      let prepared = state.prepared;
+
+      // Reuse downloaded parts if a previous attempt failed
+      // during WhatsApp delivery in this same workflow run.
+      if (
+        prepared &&
+        prepared.qualityUrl !== quality.link
+      ) {
+        await cleanupPrepared(prepared);
+        state.prepared = undefined;
+        prepared = undefined;
+      }
+
+      if (!prepared) {
+        const resolved = await cinesubzDownload(quality.link);
+        const asset = getDirectDownloadAsset(resolved);
+
+        prepared = await prepareDelivery(
+          asset,
+          quality.link
+        );
+
+        state.prepared = prepared;
+        pending.set(key, state);
+      }
+
+      await sendPreparedParts(
+        socket,
+        jid,
+        message,
+        movie,
+        quality.info,
+        prepared
+      );
+
+      // Mark sent only after every part has a WhatsApp message ID.
+      await updateMovieDeliveryTask(taskId, "sent");
+
+      // Cleanup only after the task is successfully marked sent.
+      await cleanupPrepared(prepared);
+
+      pending.delete(key);
 
       await socket.sendMessage(
         jid,
         {
-          document: file.data,
-          mimetype: file.mimetype,
-          fileName: asset.name,
-          caption: [
-            "「𝑁𝐸𝑋𝑂𝑅𝐴 𝑀𝑂𝑉𝐼𝐸 𝑅𝐸𝑉𝐼𝐸𝑊」",
-            "",
-            `🎬 ${state.info?.title || movie.title}`,
-            `🎥 ${quality.info}`,
-            asset.size ? `📦 ${asset.size}` : "",
-            "",
-            "> ©𝙿𝙾𝚆𝙴𝚁𝙴𝙳 𝙱𝚈  𝑁𝐸𝑋𝑂𝑅𝐴 𝐷𝑒𝑣. </>"
-          ].filter(Boolean).join("\n")
+          text: "✅ *Movie Review delivery completed.*"
         },
         { quoted: message }
       );
-
-      await updateMovieDeliveryTask(taskId, "sent");
-      pending.delete(key);
     } catch (error) {
       console.error("CineSubz review delivery failed:", error);
 
@@ -501,21 +1160,31 @@ export async function handleCineSubzReply(
           await updateMovieDeliveryTask(
             taskId,
             "failed",
-            error instanceof Error ? error.message : "Delivery failed"
+            error instanceof Error
+              ? error.message.slice(0, 500)
+              : "Delivery failed"
           );
         } catch (updateError) {
-          console.error("Could not update failed delivery task:", updateError);
+          console.error(
+            "Could not update failed delivery task:",
+            updateError
+          );
         }
       }
 
+      // Do not delete prepared files here.
+      // They remain available for retry until this Actions run ends.
       state.stage = "qualities";
       state.expiresAt = Date.now() + STATE_TTL;
+
       pending.set(key, state);
 
       await socket.sendMessage(
         jid,
         {
-          text: "❌ Review file delivery failed. Please try selecting the quality again later."
+          text: state.prepared
+            ? "❌ Delivery was not completed. The downloaded review files are being kept temporarily. Reply with the quality number to retry."
+            : "❌ Review file preparation or delivery failed. Please try selecting the quality again later."
         },
         { quoted: message }
       );
