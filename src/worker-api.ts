@@ -1,4 +1,3 @@
-
 import { config } from "./config.js";
 import { getGitHubOidcToken } from "./github-oidc.js";
 
@@ -17,7 +16,10 @@ export type WorkerApiAction =
   | "get_settings"
   | "cinesubz_search"
   | "cinesubz_info"
-  | "cinesubz_download";
+  | "cinesubz_download"
+  | "create_movie_delivery_task"
+  | "claim_movie_delivery_task"
+  | "update_movie_delivery_task";
 
 export type CineSubzSearchResponse = {
   success: boolean;
@@ -39,6 +41,10 @@ export type CineSubzInfoResponse = {
     title?: string;
     year?: string | number;
     imdbId?: string;
+    imdbRating?: string | number;
+    imdbVotes?: string | number;
+    rating?: string | number;
+    votes?: string | number;
     quality?: string;
     duration?: string;
     country?: string;
@@ -69,6 +75,21 @@ export type CineSubzDownloadResponse = {
   };
 };
 
+export type CreatedDeliveryTask = {
+  task_id: string;
+  worker_id: string;
+};
+
+export type ClaimedDeliveryTask = {
+  task_id: string;
+  recipient_jid: string;
+  selected_qualities: string[];
+  source_url: string;
+  details: Record<string, unknown>;
+};
+
+export type DeliveryTaskStatus = "sending" | "sent" | "failed";
+
 export async function workerApi<T = unknown>(
   action: WorkerApiAction,
   payload: Record<string, unknown> = {}
@@ -86,10 +107,7 @@ export async function workerApi<T = unknown>(
       "Content-Type": "application/json",
       Accept: "application/json"
     },
-    body: JSON.stringify({
-      ...payload,
-      action
-    }),
+    body: JSON.stringify({ ...payload, action }),
     signal: AbortSignal.timeout(30_000),
     cache: "no-store"
   });
@@ -106,8 +124,7 @@ export async function workerApi<T = unknown>(
 
   if (!response.ok || result.success !== true) {
     throw new Error(
-      result.error ||
-      `Worker API request failed (${response.status})`
+      result.error || `Worker API request failed (${response.status})`
     );
   }
 
@@ -142,5 +159,37 @@ export function cinesubzDownload(
   return workerApi<CineSubzDownloadResponse>(
     "cinesubz_download",
     { url }
+  );
+}
+
+export function createMovieDeliveryTask(payload: {
+  movie_url: string;
+  quality_url: string;
+  recipient_jid: string;
+  quality: string;
+}): Promise<CreatedDeliveryTask> {
+  return workerApi<CreatedDeliveryTask>(
+    "create_movie_delivery_task",
+    payload
+  );
+}
+
+export function claimMovieDeliveryTask(
+  taskId: string
+): Promise<ClaimedDeliveryTask> {
+  return workerApi<ClaimedDeliveryTask>(
+    "claim_movie_delivery_task",
+    { task_id: taskId }
+  );
+}
+
+export function updateMovieDeliveryTask(
+  taskId: string,
+  status: DeliveryTaskStatus,
+  error?: string
+): Promise<{ task_id: string; status: string }> {
+  return workerApi(
+    "update_movie_delivery_task",
+    { task_id: taskId, status, error }
   );
 }
