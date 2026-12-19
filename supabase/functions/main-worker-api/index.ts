@@ -29,7 +29,10 @@ type ApiAction =
   | "session_status"
   | "auth_snapshot"
   | "auth_write"
-  | "get_settings";
+  | "get_settings"
+  | "cinesubz_search"
+  | "cinesubz_info"
+  | "cinesubz_download";
 
 type GitHubIdentity = {
   repositoryId: number;
@@ -203,7 +206,7 @@ async function verifyGitHubIdentity(
     throw new ApiError("Invalid GitHub commit SHA", 401);
   }
 
-  if (!["workflow_dispatch", "schedule"].includes(eventName)) {
+  if (eventName !== "workflow_dispatch") {
     throw new ApiError("GitHub workflow event is not permitted", 403);
   }
 
@@ -944,6 +947,171 @@ async function getSafeSettings(
 }
 
 // ============================================================
+// CINESUBZ API PROXY
+// MOCHI_API_KEY remains inside Supabase Edge Function Secrets.
+// ============================================================
+
+const CINESUBZ_API_BASE = (
+  Deno.env.get("MOCHI_API_BASE") ?? "https://mochi-apis.koyeb.app"
+).replace(/\/+$/, "");
+
+const CINESUBZ_MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
+
+function getMochiApiKey(): string {
+  const key = Deno.env.get("MOCHI_API_KEY")?.trim();
+
+  if (!key) {
+    throw new ApiError("CineSubz API is not configured", 503);
+  }
+
+  return key;
+}
+
+function validateCineSubzUrl(value: unknown, name = "url"): string {
+  if (typeof value !== "string" || value.length < 1 || value.length > 2048) {
+    throw new ApiError("Invalid CineSubz URL", 400);
+  }
+
+  let parsed: URL;
+
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new ApiError("Invalid CineSubz URL", 400);
+  }
+
+  const host = parsed.hostname.toLowerCase();
+
+  if (
+    parsed.protocol !== "https:" ||
+    !(host === "cinesubz.net" || host.endsWith(".cinesubz.net")) ||
+    parsed.username ||
+    parsed.password ||
+    parsed.port
+  ) {
+    throw new ApiError("Untrusted CineSubz " + name, 400);
+  }
+
+  return parsed.toString();
+}
+
+async function cinesubzRequest(
+  action: "cinesubz_search" | "cinesubz_info" | "cinesubz_download",
+  body: Record<string, unknown>
+): Promise<unknown> {
+  const apiKey = getMochiApiKey();
+  const endpoint = new URL(CINESUBZ_API_BASE);
+
+  if (endpoint.protocol !== "https:") {
+    throw new ApiError("CineSubz API endpoint must use HTTPS", 503);
+  }
+
+  let path: string;
+  const params = new URLSearchParams();
+
+  if (action === "cinesubz_search") {
+    const query = typeof body.query === "string" ? body.query.trim() : "";
+
+    if (query.length < 1 || query.length > 150) {
+      throw new ApiError("Search query must be 1-150 characters", 400);
+    }
+
+    path = "/api/movie/cinesubz/search";
+    params.set("q", query);
+    params.set("filter", "all");
+  } else if (action === "cinesubz_info") {
+    const movieUrl = validateCineSubzUrl(body.url, "movie URL");
+
+    path = "/api/movie/cinesubz/info";
+    params.set("url", movieUrl);
+  } else {
+    const qualityUrl = validateCineSubzUrl(body.url, "quality URL");
+
+    path = "/api/movie/cinesubz/download";
+    params.set("url", encodeURIComponent(qualityUrl));
+    params.set("type", "movie");
+  }
+
+  endpoint.pathname = endpoint.pathname.replace(/\/+$/, "") + path;
+  endpoint.search = params.toString();
+  endpoint.searchParams.set("api_key", apiKey);
+
+  let response: Response;
+
+  try {
+    response = await fetch(endpoint.toString(), {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        "Cache-Control": "no-store"
+      },
+      signal: AbortSignal.timeout(25_000),
+      cache: "no-store",
+      redirect: "error"
+    });
+  } catch {
+    throw new ApiError("CineSubz API request failed", 502);
+  }
+
+  if (!response.ok) {
+    throw new ApiError(
+      response.status === 404
+        ? "CineSubz result was not found"
+        : "CineSubz API returned an error",
+      response.status >= 500 ? 502 : 400
+    );
+  }
+
+  const contentLength = Number(
+    response.headers.get("content-length") ?? "0"
+  );
+
+  if (
+    Number.isFinite(contentLength) &&
+    contentLength > CINESUBZ_MAX_RESPONSE_BYTES
+  ) {
+    await response.body?.cancel();
+    throw new ApiError("CineSubz response is too large", 502);
+  }
+
+  let raw: string;
+
+  try {
+    raw = await response.text();
+  } catch {
+    throw new ApiError("Could not read CineSubz response", 502);
+  }
+
+  if (
+    new TextEncoder().encode(raw).byteLength >
+    CINESUBZ_MAX_RESPONSE_BYTES
+  ) {
+    throw new ApiError("CineSubz response is too large", 502);
+  }
+
+  let result: unknown;
+
+  try {
+    result = JSON.parse(raw);
+  } catch {
+    throw new ApiError("CineSubz returned invalid JSON", 502);
+  }
+
+  if (!isObject(result) || result.success !== true) {
+    throw new ApiError("CineSubz did not return a successful result", 502);
+  }
+
+  if (
+    action === "cinesubz_download" &&
+    (!isObject(result.data) || result.data.success !== true)
+  ) {
+    throw new ApiError("CineSubz download link is unavailable", 502);
+  }
+
+  return result;
+}
+
+// ============================================================
 // REQUEST BODY LIMITS
 // ============================================================
 
@@ -1055,7 +1223,10 @@ Deno.serve(async (req: Request) => {
       "session_status",
       "auth_snapshot",
       "auth_write",
-      "get_settings"
+      "get_settings",
+      "cinesubz_search",
+      "cinesubz_info",
+      "cinesubz_download"
     ];
 
     if (!allowedActions.includes(action)) {
@@ -1102,6 +1273,14 @@ Deno.serve(async (req: Request) => {
       return success(
         await getSafeSettings(db, bot.id)
       );
+    }
+
+    if (
+      action === "cinesubz_search" ||
+      action === "cinesubz_info" ||
+      action === "cinesubz_download"
+    ) {
+      return success(await cinesubzRequest(action, body));
     }
 
     throw new ApiError("Unsupported worker action", 400);
