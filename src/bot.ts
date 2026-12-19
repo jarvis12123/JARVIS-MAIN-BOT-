@@ -1,4 +1,3 @@
-
 import makeWASocket, {
   DisconnectReason,
   type WASocket,
@@ -37,17 +36,13 @@ const STARTUP_MESSAGE = `✈︎ 𝐉.𝐀.𝐑.𝐕.𝐈.𝐒. 𝐈𝐒 𝐂𝐎
 ━━━━━━━━━━━━━━━━━━━━━━
 > ©𝙿𝙾𝚆𝙴𝚁𝙴𝙳 𝙱𝚈  𝑁𝐸𝑋𝑂𝑅𝐴 𝐷𝑒𝑣. </>`;
 
-async function sendStartupNotification(
-  socket: WASocket
-): Promise<void> {
+async function sendStartupNotification(socket: WASocket): Promise<void> {
   const personalJid = socket.user?.id;
-
   if (!personalJid) {
     throw new Error("WhatsApp personal JID is unavailable");
   }
 
   const image = await readFile(STARTUP_IMAGE_PATH);
-
   await socket.sendMessage(personalJid, {
     image,
     caption: STARTUP_MESSAGE
@@ -58,7 +53,6 @@ async function sendStartupNotification(
 
 function extractMessageBody(message: WAMessage): string {
   const content = message.message;
-
   if (!content) return "";
 
   return (
@@ -98,22 +92,16 @@ async function dispatchCommand(
 
   switch (commandName) {
     case ".menu":
-      if (args.length === 0) {
-        await menuCommand(context);
-      }
+      if (args.length === 0) await menuCommand(context);
       return;
 
     case ".setting":
     case ".settings":
-      if (args.length === 0) {
-        await settingCommand(context);
-      }
+      if (args.length === 0) await settingCommand(context);
       return;
 
     case ".ping":
-      if (args.length === 0) {
-        await pingCommand(context);
-      }
+      if (args.length === 0) await pingCommand(context);
       return;
 
     case ".cinesubz":
@@ -121,7 +109,7 @@ async function dispatchCommand(
       return;
 
     default:
-      // Unknown commands are intentionally silent.
+      // Unknown commands remain intentionally silent.
       return;
   }
 }
@@ -138,9 +126,7 @@ export async function startBot(
     flushAuthWrites
   } = await createAuthState();
 
-  await workerApi("session_status", {
-    status: "connecting"
-  });
+  await workerApi("session_status", { status: "connecting" });
 
   const socket = makeWASocket({
     auth: state,
@@ -155,7 +141,6 @@ export async function startBot(
   let stopping = false;
   let saveFailed = false;
   let startupNotificationAttempted = false;
-
   let saveQueue = Promise.resolve();
 
   const activeHandlers = new Set<Promise<void>>();
@@ -167,13 +152,10 @@ export async function startBot(
       .then(() => saveCreds())
       .catch(async error => {
         saveFailed = true;
-
         console.error("WhatsApp credentials save failed:", error);
 
         try {
-          await workerApi("session_status", {
-            status: "error"
-          });
+          await workerApi("session_status", { status: "error" });
         } catch {
           // Shutdown handles the final persistence state.
         }
@@ -196,7 +178,6 @@ export async function startBot(
 
       if (!startupNotificationAttempted) {
         startupNotificationAttempted = true;
-
         void sendStartupNotification(socket).catch(error => {
           console.error("Startup notification failed:", error);
         });
@@ -221,9 +202,7 @@ export async function startBot(
           console.error("Could not update disconnected status:", error);
         })
         .finally(() => {
-          if (!stopping) {
-            onDisconnect(loggedOut);
-          }
+          if (!stopping) onDisconnect(loggedOut);
         });
     }
   });
@@ -233,26 +212,24 @@ export async function startBot(
 
     const task = (async (): Promise<void> => {
       for (const message of messages) {
-        if (stopping || !message.message || message.key.fromMe) {
-          continue;
-        }
+        if (stopping || !message.message || message.key.fromMe) continue;
 
         const jid = message.key.remoteJid;
 
-        if (!jid || jid.endsWith("@g.us") || jid.endsWith("@broadcast")) {
+        // Group chats are supported; broadcasts and status updates are ignored.
+        if (!jid || jid.endsWith("@broadcast") || jid === "status@broadcast") {
           continue;
         }
 
         const sender = getSenderJid(message, jid);
         const body = extractMessageBody(message);
-
         if (!body) continue;
 
         const startedAt = Date.now();
 
         try {
-          // Numeric selections are accepted only as replies to
-          // the matching CineSubz bot message.
+          // A numeric selection is accepted only when it quotes the
+          // correct CineSubz message for this sender in this chat.
           const handled = await handleCineSubzReply(
             socket,
             message,
@@ -261,8 +238,6 @@ export async function startBot(
           );
 
           if (handled) continue;
-
-          // Only the explicitly approved dot commands are routed.
           if (!body.startsWith(".")) continue;
 
           await dispatchCommand(
@@ -295,7 +270,6 @@ export async function startBot(
 
     stop: async (): Promise<void> => {
       if (stopping) return;
-
       stopping = true;
 
       await Promise.all([...activeHandlers]);
@@ -308,9 +282,7 @@ export async function startBot(
       await saveQueue;
 
       if (saveFailed) {
-        throw new Error(
-          "Credential persistence failed before shutdown"
-        );
+        throw new Error("Credential persistence failed before shutdown");
       }
 
       await saveCreds();
