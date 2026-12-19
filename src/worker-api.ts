@@ -14,7 +14,60 @@ export type WorkerApiAction =
   | "session_status"
   | "auth_snapshot"
   | "auth_write"
-  | "get_settings";
+  | "get_settings"
+  | "cinesubz_search"
+  | "cinesubz_info"
+  | "cinesubz_download";
+
+export type CineSubzSearchResponse = {
+  success: boolean;
+  data?: {
+    movies?: Array<{
+      title: string;
+      url: string;
+      type?: string;
+      image?: string;
+      rating?: string;
+      badge?: string;
+    }>;
+  };
+};
+
+export type CineSubzInfoResponse = {
+  success: boolean;
+  data?: {
+    title?: string;
+    year?: string | number;
+    imdbId?: string;
+    quality?: string;
+    duration?: string;
+    country?: string;
+    director?: string;
+    subtitleBy?: string;
+    poster?: string;
+    genres?: string[];
+    description?: string;
+    downloadLinks?: Array<{
+      link: string;
+      info: string;
+    }>;
+  };
+};
+
+export type CineSubzDownloadResponse = {
+  success: boolean;
+  data?: {
+    success?: boolean;
+    name?: string;
+    size?: string;
+    dl_links?: Array<{
+      type: string;
+      url: string;
+      id?: string;
+    }>;
+    ms?: number;
+  };
+};
 
 export async function workerApi<T = unknown>(
   action: WorkerApiAction,
@@ -37,7 +90,8 @@ export async function workerApi<T = unknown>(
       ...payload,
       action
     }),
-    signal: AbortSignal.timeout(30_000)
+    signal: AbortSignal.timeout(30_000),
+    cache: "no-store"
   });
 
   let result: WorkerApiResponse<T>;
@@ -62,4 +116,31 @@ export async function workerApi<T = unknown>(
   }
 
   return result.data;
+}
+
+export function cinesubzSearch(
+  query: string
+): Promise<CineSubzSearchResponse> {
+  return workerApi<CineSubzSearchResponse>(
+    "cinesubz_search",
+    { query }
+  );
+}
+
+export function cinesubzInfo(
+  url: string
+): Promise<CineSubzInfoResponse> {
+  return workerApi<CineSubzInfoResponse>(
+    "cinesubz_info",
+    { url }
+  );
+}
+
+export function cinesubzDownload(
+  url: string
+): Promise<CineSubzDownloadResponse> {
+  return workerApi<CineSubzDownloadResponse>(
+    "cinesubz_download",
+    { url }
+  );
 }
