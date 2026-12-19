@@ -40,11 +40,6 @@ type Movie = {
   badge?: string;
 };
 
-type DownloadLink = {
-  link: string;
-  info: string;
-};
-
 type MovieInfo = NonNullable<
   CineSubzInfoResponse["data"]
 >;
@@ -89,9 +84,13 @@ function isCineSubzUrl(value: string): boolean {
   }
 }
 
-function getQuotedMessageId(message: WAMessage): string | undefined {
-  return message.message?.extendedTextMessage
-    ?.contextInfo?.stanzaId;
+function getQuotedMessageId(
+  message: WAMessage
+): string | undefined {
+  return (
+    message.message?.extendedTextMessage
+      ?.contextInfo?.stanzaId ?? undefined
+  );
 }
 
 function getText(message: WAMessage): string {
@@ -181,8 +180,10 @@ function validateMovieInfo(
     throw new Error("Movie details are unavailable");
   }
 
-  const downloadLinks = (result.data.downloadLinks ?? [])
-    .filter((item: DownloadLink) =>
+  const downloadLinks = (
+    result.data.downloadLinks ?? []
+  )
+    .filter(item =>
       typeof item.link === "string" &&
       typeof item.info === "string" &&
       isCineSubzUrl(item.link)
@@ -206,7 +207,9 @@ function getDirectDownloadUrl(
   }
 
   const direct = result.data.dl_links?.find(
-    item => item.type.toLowerCase() === "direct"
+    item =>
+      typeof item.type === "string" &&
+      item.type.toLowerCase() === "direct"
   );
 
   if (!direct?.url) {
@@ -239,6 +242,7 @@ export const cinesubzCommand: CommandHandler = async ({
       },
       { quoted: message }
     );
+
     return;
   }
 
@@ -260,6 +264,7 @@ export const cinesubzCommand: CommandHandler = async ({
         },
         { quoted: message }
       );
+
       return;
     }
 
@@ -284,6 +289,7 @@ export const cinesubzCommand: CommandHandler = async ({
       stage: "results",
       movies
     });
+
   } catch (error) {
     console.error("CineSubz search failed:", error);
 
@@ -356,6 +362,7 @@ export async function handleCineSubzReply(
       state.expiresAt = Date.now() + STATE_TTL;
 
       pending.set(key, state);
+
     } catch (error) {
       console.error("CineSubz details failed:", error);
 
@@ -372,7 +379,9 @@ export async function handleCineSubzReply(
   }
 
   if (state.stage === "qualities") {
-    const quality = state.info?.downloadLinks?.[selected - 1];
+    const quality = state.info?.downloadLinks?.[
+      selected - 1
+    ];
 
     if (!quality || !isCineSubzUrl(quality.link)) {
       return false;
@@ -398,8 +407,12 @@ export async function handleCineSubzReply(
       );
 
       pending.delete(key);
+
     } catch (error) {
-      console.error("CineSubz download resolution failed:", error);
+      console.error(
+        "CineSubz download resolution failed:",
+        error
+      );
 
       await socket.sendMessage(
         jid,
