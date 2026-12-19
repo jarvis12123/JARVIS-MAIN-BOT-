@@ -1,16 +1,34 @@
 
-import type { WASocket, WAMessage } from "@whiskeysockets/baileys";
-import type { CommandContext, CommandHandler } from "./types.js";
+import type {
+  WASocket,
+  WAMessage
+} from "@whiskeysockets/baileys";
 
-const API_BASE = (
-  process.env.MOCHI_API_BASE?.trim() ||
-  "https://mochi-apis.koyeb.app"
-).replace(/\/+$/, "");
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
 
-const API_KEY = process.env.MOCHI_API_KEY?.trim();
+import type {
+  CommandContext,
+  CommandHandler
+} from "./types.js";
 
-const MENU_BANNER = "jarvis-menu-banner.png";
+import {
+  cinesubzSearch,
+  cinesubzInfo,
+  cinesubzDownload,
+  type CineSubzInfoResponse,
+  type CineSubzSearchResponse,
+  type CineSubzDownloadResponse
+} from "../worker-api.js";
+
+const MENU_BANNER_PATH = resolve(
+  process.cwd(),
+  "assets",
+  "jarvis-menu-banner.png"
+);
+
 const MAX_RESULTS = 8;
+const MAX_QUALITIES = 10;
 const STATE_TTL = 10 * 60 * 1000;
 
 type Movie = {
@@ -22,53 +40,27 @@ type Movie = {
   badge?: string;
 };
 
-type SearchResponse = {
-  success?: boolean;
-  data?: {
-    movies?: Movie[];
-  };
-};
-
 type DownloadLink = {
   link: string;
   info: string;
 };
 
-type MovieInfo = {
-  title?: string;
-  year?: string | number;
-  imdbId?: string;
-  quality?: string;
-  duration?: string;
-  country?: string;
-  director?: string;
-  subtitleBy?: string;
-  poster?: string;
-  genres?: string[];
-  description?: string;
-  downloadLinks?: DownloadLink[];
-};
-
-type InfoResponse = {
-  success?: boolean;
-  data?: MovieInfo;
-};
+type MovieInfo = NonNullable<
+  CineSubzInfoResponse["data"]
+>;
 
 type PendingState = {
-  owner: string;
-  chat: string;
   replyTo: string;
   expiresAt: number;
   stage: "results" | "qualities";
   movies?: Movie[];
-  movie?: Movie;
   info?: MovieInfo;
 };
 
 const pending = new Map<string, PendingState>();
 
-function stateKey(chat: string, owner: string): string {
-  return `${chat}:${owner}`;
+function stateKey(chat: string, sender: string): string {
+  return `${chat}:${sender}`;
 }
 
 function cleanExpiredStates(): void {
@@ -87,8 +79,10 @@ function isCineSubzUrl(value: string): boolean {
 
     return (
       url.protocol === "https:" &&
-      (url.hostname === "cinesubz.net" ||
-        url.hostname.endsWith(".cinesubz.net"))
+      (
+        url.hostname === "cinesubz.net" ||
+        url.hostname.endsWith(".cinesubz.net")
+      )
     );
   } catch {
     return false;
@@ -109,7 +103,7 @@ function getText(message: WAMessage): string {
 }
 
 function formatMovieResults(movies: Movie[]): string {
-  const lines = [
+  return [
     "╭─「 🎬 𝗖𝗜𝗡𝗘𝗦𝗨𝗕𝗭 𝗦𝗘𝗔𝗥𝗖𝗛 」",
     "│",
     ...movies.map((movie, index) =>
@@ -121,9 +115,7 @@ function formatMovieResults(movies: Movie[]): string {
     "💡 Reply to this message with a movie number.",
     "",
     "> ©𝙿𝙾𝚆𝙴𝚁𝙴𝙳 𝙱𝚈  𝑁𝐸𝑋𝑂𝑅𝐴 𝐷𝑒𝑣. </>"
-  ];
-
-  return lines.join("\n");
+  ].join("\n");
 }
 
 function formatMovieInfo(info: MovieInfo): string {
@@ -133,7 +125,8 @@ function formatMovieInfo(info: MovieInfo): string {
     ? info.description.slice(0, 700)
     : "No description available.";
 
-  const qualities = info.downloadLinks ?? [];
+  const qualities = (info.downloadLinks ?? [])
+    .slice(0, MAX_QUALITIES);
 
   return [
     "╭─「 🎬 𝗠𝗢𝗩𝗜𝗘 𝗗𝗘𝗧𝗔𝗜𝗟𝗦 」",
@@ -157,7 +150,7 @@ function formatMovieInfo(info: MovieInfo): string {
       ? "Reply to this message with a quality number."
       : "No quality options are available.",
     "",
-    ...qualities.slice(0, 10).map((item, index) =>
+    ...qualities.map((item, index) =>
       `${index + 1}. ${item.info}`
     ),
     "",
@@ -165,37 +158,9 @@ function formatMovieInfo(info: MovieInfo): string {
   ].join("\n");
 }
 
-async function apiGet<T>(path: string): Promise<T> {
-  if (!API_KEY) {
-    throw new Error("MOCHI_API_KEY is not configured");
-  }
-
-  const response = await fetch(`${API_BASE}${path}`, {
-    method: "GET",
-    headers: {
-      Accept: "application/json"
-    },
-    signal: AbortSignal.timeout(25_000)
-  });
-
-  if (!response.ok) {
-    throw new Error(`CineSubz API error (${response.status})`);
-  }
-
-  return await response.json() as T;
-}
-
-async function searchMovies(query: string): Promise<Movie[]> {
-  const params = new URLSearchParams({
-    q: query,
-    filter: "all",
-    api_key: API_KEY!
-  });
-
-  const result = await apiGet<SearchResponse>(
-    `/api/movie/cinesubz/search?${params.toString()}`
-  );
-
+function validateMovies(
+  result: CineSubzSearchResponse
+): Movie[] {
   if (result.success !== true) {
     throw new Error("CineSubz search was unsuccessful");
   }
@@ -209,34 +174,52 @@ async function searchMovies(query: string): Promise<Movie[]> {
     .slice(0, MAX_RESULTS);
 }
 
-async function getMovieInfo(movie: Movie): Promise<MovieInfo> {
-  if (!isCineSubzUrl(movie.url)) {
-    throw new Error("Invalid movie URL");
-  }
-
-  const params = new URLSearchParams({
-    url: movie.url,
-    api_key: API_KEY!
-  });
-
-  const result = await apiGet<InfoResponse>(
-    `/api/movie/cinesubz/info?${params.toString()}`
-  );
-
+function validateMovieInfo(
+  result: CineSubzInfoResponse
+): MovieInfo {
   if (result.success !== true || !result.data) {
     throw new Error("Movie details are unavailable");
   }
 
+  const downloadLinks = (result.data.downloadLinks ?? [])
+    .filter((item: DownloadLink) =>
+      typeof item.link === "string" &&
+      typeof item.info === "string" &&
+      isCineSubzUrl(item.link)
+    )
+    .slice(0, MAX_QUALITIES);
+
   return {
     ...result.data,
-    downloadLinks: (result.data.downloadLinks ?? [])
-      .filter(item =>
-        typeof item.link === "string" &&
-        typeof item.info === "string" &&
-        isCineSubzUrl(item.link)
-      )
-      .slice(0, 10)
+    downloadLinks
   };
+}
+
+function getDirectDownloadUrl(
+  result: CineSubzDownloadResponse
+): string {
+  if (
+    result.success !== true ||
+    result.data?.success !== true
+  ) {
+    throw new Error("CineSubz download resolution failed");
+  }
+
+  const direct = result.data.dl_links?.find(
+    item => item.type.toLowerCase() === "direct"
+  );
+
+  if (!direct?.url) {
+    throw new Error("No direct download link was returned");
+  }
+
+  const url = new URL(direct.url);
+
+  if (url.protocol !== "https:") {
+    throw new Error("Invalid download URL");
+  }
+
+  return url.toString();
 }
 
 export const cinesubzCommand: CommandHandler = async ({
@@ -249,46 +232,53 @@ export const cinesubzCommand: CommandHandler = async ({
   const query = args.join(" ").trim();
 
   if (!query) {
-    await socket.sendMessage(jid, {
-      text: "🎬 Usage: .cinesubz <movie name>"
-    }, {
-      quoted: message
-    });
-
+    await socket.sendMessage(
+      jid,
+      {
+        text: "🎬 Usage: .cinesubz <movie name>"
+      },
+      { quoted: message }
+    );
     return;
   }
 
   cleanExpiredStates();
 
+  const key = stateKey(jid, sender);
+
   try {
-    const movies = await searchMovies(query);
+    const result = await cinesubzSearch(query);
+    const movies = validateMovies(result);
 
     if (movies.length === 0) {
-      await socket.sendMessage(jid, {
-        text: "❌ No CineSubz results found."
-      }, {
-        quoted: message
-      });
+      pending.delete(key);
 
+      await socket.sendMessage(
+        jid,
+        {
+          text: "❌ No CineSubz results found."
+        },
+        { quoted: message }
+      );
       return;
     }
 
-    const sent = await socket.sendMessage(jid, {
-      image: {
-        url: `${process.env.BOT_ASSET_BASE_URL || ""}/${MENU_BANNER}`
+    const banner = await readFile(MENU_BANNER_PATH);
+
+    const sent = await socket.sendMessage(
+      jid,
+      {
+        image: banner,
+        caption: formatMovieResults(movies)
       },
-      caption: formatMovieResults(movies)
-    }, {
-      quoted: message
-    });
+      { quoted: message }
+    );
 
     if (!sent?.key?.id) {
       throw new Error("Could not register search message");
     }
 
-    pending.set(stateKey(jid, sender), {
-      owner: sender,
-      chat: jid,
+    pending.set(key, {
       replyTo: sent.key.id,
       expiresAt: Date.now() + STATE_TTL,
       stage: "results",
@@ -297,11 +287,13 @@ export const cinesubzCommand: CommandHandler = async ({
   } catch (error) {
     console.error("CineSubz search failed:", error);
 
-    await socket.sendMessage(jid, {
-      text: "❌ CineSubz search failed. Please try again later."
-    }, {
-      quoted: message
-    });
+    await socket.sendMessage(
+      jid,
+      {
+        text: "❌ CineSubz search failed. Please try again later."
+      },
+      { quoted: message }
+    );
   }
 };
 
@@ -313,7 +305,8 @@ export async function handleCineSubzReply(
 ): Promise<boolean> {
   cleanExpiredStates();
 
-  const state = pending.get(stateKey(jid, sender));
+  const key = stateKey(jid, sender);
+  const state = pending.get(key);
 
   if (!state || state.expiresAt <= Date.now()) {
     return false;
@@ -321,8 +314,6 @@ export async function handleCineSubzReply(
 
   const quotedId = getQuotedMessageId(message);
 
-  // Only accept replies to the exact bot message
-  // created for this user's current selection.
   if (!quotedId || quotedId !== state.replyTo) {
     return false;
   }
@@ -338,42 +329,43 @@ export async function handleCineSubzReply(
   if (state.stage === "results") {
     const movie = state.movies?.[selected - 1];
 
-    if (!movie) {
+    if (!movie || !isCineSubzUrl(movie.url)) {
       return false;
     }
 
     try {
-      const info = await getMovieInfo(movie);
+      const result = await cinesubzInfo(movie.url);
+      const info = validateMovieInfo(result);
 
-      const sent = await socket.sendMessage(jid, {
-        image: movie.image
-          ? { url: movie.image }
-          : undefined,
-        text: formatMovieInfo(info)
-      }, {
-        quoted: message
-      });
+      const sent = await socket.sendMessage(
+        jid,
+        {
+          text: formatMovieInfo(info)
+        },
+        { quoted: message }
+      );
 
       if (!sent?.key?.id) {
-        throw new Error("Could not register details message");
+        throw new Error("Could not register movie details message");
       }
 
       state.stage = "qualities";
       state.replyTo = sent.key.id;
-      state.movie = movie;
       state.info = info;
       state.movies = undefined;
       state.expiresAt = Date.now() + STATE_TTL;
 
-      pending.set(stateKey(jid, sender), state);
+      pending.set(key, state);
     } catch (error) {
       console.error("CineSubz details failed:", error);
 
-      await socket.sendMessage(jid, {
-        text: "❌ Could not load movie details."
-      }, {
-        quoted: message
-      });
+      await socket.sendMessage(
+        jid,
+        {
+          text: "❌ Could not load movie details."
+        },
+        { quoted: message }
+      );
     }
 
     return true;
@@ -386,23 +378,38 @@ export async function handleCineSubzReply(
       return false;
     }
 
-    // This stage displays the selected quality page.
-    // File delivery is handled separately by the secured
-    // Main Bot worker queue integration.
-    await socket.sendMessage(jid, {
-      text: [
-        "╭─「 🎬 𝗤𝗨𝗔𝗟𝗜𝗧𝗬 𝗦𝗘𝗟𝗘𝗖𝗧𝗘𝗗 」",
-        "│",
-        `├─ ${quality.info}`,
-        `├─ ${quality.link}`,
-        "│",
-        "╰───────────────────────────●●►"
-      ].join("\n")
-    }, {
-      quoted: message
-    });
+    try {
+      const result = await cinesubzDownload(quality.link);
+      const directUrl = getDirectDownloadUrl(result);
 
-    pending.delete(stateKey(jid, sender));
+      await socket.sendMessage(
+        jid,
+        {
+          text: [
+            "╭─「 🎬 𝗗𝗢𝗪𝗡𝗟𝗢𝗔𝗗 𝗥𝗘𝗔𝗗𝗬 」",
+            "│",
+            `├─ ${quality.info}`,
+            `├─ ${directUrl}`,
+            "│",
+            "╰───────────────────────────●●►"
+          ].join("\n")
+        },
+        { quoted: message }
+      );
+
+      pending.delete(key);
+    } catch (error) {
+      console.error("CineSubz download resolution failed:", error);
+
+      await socket.sendMessage(
+        jid,
+        {
+          text: "❌ Could not prepare this download. Please try again later."
+        },
+        { quoted: message }
+      );
+    }
+
     return true;
   }
 
