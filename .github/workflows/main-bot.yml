@@ -28,6 +28,13 @@ jobs:
           node-version: "22"
           cache: npm
 
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version
+          ffprobe -version
+
       - name: Request GitHub OIDC token
         id: oidc
         shell: bash
