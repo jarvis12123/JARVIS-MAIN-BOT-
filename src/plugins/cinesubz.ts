@@ -113,8 +113,6 @@ function cleanExpiredStates(): void {
 
   for (const [key, state] of pending.entries()) {
     if (state.expiresAt <= now) {
-      // Runner temporary storage is automatically removed when
-      // the GitHub Actions job finishes.
       pending.delete(key);
     }
   }
@@ -177,10 +175,11 @@ function formatMovieResults(movies: Movie[]): string {
   ].join("\n");
 }
 
+/**
+ * J.A.R.V.I.S. Movie Details message format.
+ */
 function formatMovieInfo(movie: Movie, info: MovieInfo): string {
   const qualities = (info.downloadLinks ?? []).slice(0, MAX_QUALITIES);
-
-  const genres = info.genres?.slice(0, 8).join(", ") || "N/A";
 
   const rating =
     info.imdbRating ??
@@ -188,48 +187,92 @@ function formatMovieInfo(movie: Movie, info: MovieInfo): string {
     movie.rating ??
     "N/A";
 
-  const votes = info.imdbVotes ?? info.votes ?? "N/A";
+  const votes =
+    info.imdbVotes ??
+    info.votes ??
+    "N/A";
+
+  const title = info.title || movie.title;
+  const year = info.year || extractYear(movie);
+
+  const subtitleText = `${title} ${info.subtitleBy ?? ""}`;
+
+  const subtitle = /sinhala/i.test(subtitleText)
+    ? "Sinhala Subtitles"
+    : info.subtitleBy || "N/A";
+
+  const genres = (info.genres ?? [])
+    .filter(Boolean)
+    .slice(0, 8)
+    .join(" · ") || "N/A";
 
   const description = (info.description || "No synopsis available.")
     .replace(/\s+/g, " ")
-    .slice(0, 240);
+    .trim();
 
-  const lines = [
-    "「🎬 𝑴𝑶𝑽𝑰𝑬 𝑹𝑬𝑽𝑰𝑬𝑾」",
+  function formatQuality(value: string): string {
+    const cleaned = value
+      .replace(/\s*•\s*English/gi, "")
+      .replace(/\s*•\s*/g, " ")
+      .trim();
+
+    const match = cleaned.match(
+      /^(.+?)\s+((?:\d+(?:\.\d+)?\s*(?:MB|GB)))/i
+    );
+
+    if (match) {
+      return `${match[1]?.trim()} (${match[2]?.trim()})`;
+    }
+
+    return cleaned;
+  }
+
+  const qualityLines = qualities.map(
+    (item, index) =>
+      `${index + 1}➢ \`${formatQuality(item.info)}\``
+  );
+
+  const headerLines = [
+    "🎬 *J.A.R.V.I.S. — MOVIE DETAILS*",
+    "━━━━━━━━━━━━━━━━━━━━━━",
+    `> 🎞️ *Title:* \`${title}\``,
+    `> 🌐 *Subs:* \`${subtitle}\``,
+    `> 📅 *Year:* \`${year}\``,
+    `> ⭐ *IMDb:* \`${rating} (${votes})\``,
+    `> 🕒 *Runtime:* \`${info.duration || "N/A"}\``,
+    `> 🏷️ *Genres:* \`${genres}\``,
+    "━━━━━━━━━━━━━━━━━━━━━━",
+    "📝 *Synopsis:*",
+    ">"
+  ];
+
+  const footerLines = [
+    "━━━━━━━━━━━━━━━━━━━━━━",
+    "💡 *Reply with a number to select quality*",
     "",
-    `🎞️ *Title:* ${info.title || movie.title}`,
-    `🌐 *Subtitle:* ${info.subtitleBy || "N/A"}`,
-    `📅 *Year:* ${info.year || extractYear(movie)}`,
-    `⭐ *IMDb:* ${rating} (${votes} votes)`,
-    `⏱️ *Runtime:* ${info.duration || "N/A"}`,
-    `🏷️ *Genres:* ${genres}`,
+    ...qualityLines,
     "",
-    "📖 *Synopsis*",
-    description,
-    "",
-    "🎥 *Available Review Files*",
-    ...qualities.map((item, index) => `${index + 1}➢ ${item.info}`),
-    "",
-    qualities.length
-      ? "📌 *Reply with the quality number to receive the review file.*"
-      : "No review files are available for this title.",
+    "> #NOTE `[Movie or document files larger than 2GB can also be obtained in several parts.]`",
     "",
     "> ©𝙿𝙾𝚆𝙴𝚁𝙴𝙳 𝙱𝚈  𝑁𝐸𝑋𝑂𝑅𝐴 𝐷𝑒𝑣. </>"
   ];
 
-  let caption = lines.join("\n");
+  const header = headerLines.join("\n");
+  const footer = footerLines.join("\n");
 
-  if (caption.length > 1000) {
-    const index = lines.indexOf(description);
+  const maxSynopsisLength = Math.max(
+    0,
+    1024 - header.length - footer.length - 2
+  );
 
-    if (index >= 0) {
-      lines[index] = `${description.slice(0, 110)}…`;
-    }
+  const synopsis = description.length > maxSynopsisLength
+    ? `${description.slice(
+        0,
+        Math.max(0, maxSynopsisLength - 1)
+      ).trimEnd()}…`
+    : description;
 
-    caption = lines.join("\n");
-  }
-
-  return caption.slice(0, 1024);
+  return `${header}${synopsis}\n${footer}`.slice(0, 1024);
 }
 
 function validateMovies(result: CineSubzSearchResponse): Movie[] {
@@ -296,8 +339,6 @@ function getDirectDownloadAsset(
 
   const url = new URL(direct.url);
 
-  // The old R2-only hostname restriction is intentionally removed.
-  // HTTPS, credentials, DNS and public-IP validation remain required.
   if (
     url.protocol !== "https:" ||
     !url.hostname ||
@@ -356,8 +397,6 @@ function isPublicIp(address: string): boolean {
   if (version === 6) {
     const normalized = address.toLowerCase();
 
-    // Only accept globally routable IPv6 addresses.
-    // Reject loopback, link-local, unique-local and mapped IPv4.
     return (
       normalized.startsWith("2") ||
       normalized.startsWith("3")
@@ -625,9 +664,8 @@ async function splitReviewFile(
       `${baseName}${media.extension}`
     );
 
-    await import("node:fs/promises").then(fs =>
-      fs.rename(sourcePath, finalPath)
-    );
+    const fs = await import("node:fs/promises");
+    await fs.rename(sourcePath, finalPath);
 
     return {
       parts: [{
@@ -659,12 +697,8 @@ async function splitReviewFile(
       force: true
     });
 
-    await mkdtemp(
-      path.join(directory, "prepare-")
-    ).catch(() => undefined);
-
-    const { mkdir } = await import("node:fs/promises");
-    await mkdir(outputDirectory, { recursive: true });
+    const fs = await import("node:fs/promises");
+    await fs.mkdir(outputDirectory, { recursive: true });
 
     const outputPattern = path.join(
       outputDirectory,
@@ -727,11 +761,10 @@ async function splitReviewFile(
       };
     }
 
-    // Keyframe boundaries can make segment sizes uneven.
-    // Increase the number of parts and try again.
-    partCount = Math.max(partCount + 1, Math.ceil(
-      sourceStat.size / TARGET_PART_BYTES
-    ));
+    partCount = Math.max(
+      partCount + 1,
+      Math.ceil(sourceStat.size / TARGET_PART_BYTES)
+    );
   }
 
   throw new Error(
@@ -847,8 +880,6 @@ async function sendPreparedParts(
       );
     }
 
-    // Remember successful parts so a retry in the same
-    // workflow run does not intentionally resend them.
     prepared.sentParts = index + 1;
   }
 }
@@ -1075,7 +1106,6 @@ export async function handleCineSubzReply(
       return false;
     }
 
-    // Lock this user's selection before any asynchronous work.
     state.stage = "delivering";
     pending.set(key, state);
 
@@ -1104,8 +1134,6 @@ export async function handleCineSubzReply(
 
       let prepared = state.prepared;
 
-      // Reuse downloaded parts if a previous attempt failed
-      // during WhatsApp delivery in this same workflow run.
       if (
         prepared &&
         prepared.qualityUrl !== quality.link
@@ -1137,10 +1165,8 @@ export async function handleCineSubzReply(
         prepared
       );
 
-      // Mark sent only after every part has a WhatsApp message ID.
       await updateMovieDeliveryTask(taskId, "sent");
 
-      // Cleanup only after the task is successfully marked sent.
       await cleanupPrepared(prepared);
 
       pending.delete(key);
@@ -1172,8 +1198,6 @@ export async function handleCineSubzReply(
         }
       }
 
-      // Do not delete prepared files here.
-      // They remain available for retry until this Actions run ends.
       state.stage = "qualities";
       state.expiresAt = Date.now() + STATE_TTL;
 
