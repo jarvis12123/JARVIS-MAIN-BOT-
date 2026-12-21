@@ -1,4 +1,9 @@
-import { createClient } from "npm:@supabase/supabase-js@2.57.4";
+import {
+  createClient,
+  type SupabaseClient
+} from "npm:@supabase/supabase-js@2.57.4";
+
+export type WorkerDb = SupabaseClient<any, "public">;
 
 type DeliveryAction =
   | "create_movie_delivery_task"
@@ -28,6 +33,7 @@ function requiredText(value: unknown, name: string, maxLength: number): string {
 function validateCineSubzUrl(value: unknown, label: string): string {
   const raw = requiredText(value, label, 2048);
   let url: URL;
+
   try {
     url = new URL(raw);
   } catch {
@@ -44,6 +50,7 @@ function validateCineSubzUrl(value: unknown, label: string): string {
   ) {
     return fail(`Untrusted ${label}`);
   }
+
   return url.toString();
 }
 
@@ -56,17 +63,15 @@ function isAllowedRecipient(value: string): boolean {
 }
 
 async function sha256Hex(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(value)
-  );
+  const bytes = new TextEncoder().encode(value);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
   return Array.from(new Uint8Array(digest))
-    .map(byte => byte.toString(16).padStart(2, "0"))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
     .join("");
 }
 
 export async function handleMovieDeliveryAction(
-  db: ReturnType<typeof createClient>,
+  db: WorkerDb,
   identity: WorkerIdentity,
   bot: BotRecord,
   action: DeliveryAction,
@@ -126,7 +131,7 @@ export async function handleMovieDeliveryAction(
     if (readError) throw readError;
     if (!before) fail("Delivery task is not available to this Bot", 409);
 
-    // This RPC performs an atomic queued -> processing transition.
+    // Database RPC must perform an atomic queued -> processing transition.
     const { data: claimed, error: claimError } = await db.rpc(
       "claim_jarvis_movie_delivery_task",
       { p_task_id: taskId }
@@ -136,16 +141,17 @@ export async function handleMovieDeliveryAction(
     if (claimed !== true) fail("Delivery task was already claimed", 409);
 
     const now = new Date();
+    const nowIso = now.toISOString();
     const leaseExpiresAt = new Date(now.getTime() + 5 * 60 * 1000).toISOString();
 
     const { data: assigned, error: assignError } = await db
       .from("jarvis_movie_delivery_tasks")
       .update({
         worker_instance_id: identity.workerId,
-        claimed_at: now.toISOString(),
+        claimed_at: nowIso,
         lease_expires_at: leaseExpiresAt,
-        started_at: now.toISOString(),
-        updated_at: now.toISOString()
+        started_at: nowIso,
+        updated_at: nowIso
       })
       .eq("task_id", taskId)
       .eq("bot_id", bot.id)

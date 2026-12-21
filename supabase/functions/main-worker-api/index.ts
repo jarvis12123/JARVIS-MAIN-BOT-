@@ -1,7 +1,9 @@
-
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
 import { createRemoteJWKSet, jwtVerify } from "npm:jose@5.9.6";
-import { handleMovieDeliveryAction } from "./delivery-tasks.ts";
+import {
+  handleMovieDeliveryAction,
+  type WorkerDb
+} from "./delivery-tasks.ts";
 
 const ISSUER = "https://token.actions.githubusercontent.com";
 const AUDIENCE = "jarvis-main-bot";
@@ -59,6 +61,40 @@ type AuthWriteRecord = {
   value: string | null;
 };
 
+type VerifiedRepository = {
+  id: string;
+  bot_id: string;
+  owner_user_id: string;
+  github_repository_id: number;
+  github_owner_id: number;
+  owner: string;
+  repository_name: string;
+  full_name: string;
+  default_branch: string;
+  workflow_path: string;
+  verification_status: string;
+};
+
+type VerifiedBot = {
+  id: string;
+  uid: string;
+  owner_user_id: string;
+  status: string;
+};
+
+type VerifiedRun = {
+  id: string;
+  bot_id: string;
+  github_repository_id: number;
+  github_run_id: number;
+  github_run_attempt: number;
+  commit_sha: string;
+  branch_name: string;
+  workflow_path: string;
+  status: string;
+  worker_instance_id: string;
+};
+
 class ApiError extends Error {
   status: number;
 
@@ -85,54 +121,36 @@ function failure(message: string, status: number): Response {
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    !Array.isArray(value)
-  );
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function requiredString(
-  value: unknown,
-  name: string,
-  status = 401
-): string {
+function requiredString(value: unknown, name: string, status = 401): string {
   if (typeof value !== "string" || value.length === 0) {
     throw new ApiError(`Invalid ${name}`, status);
   }
-
   return value;
 }
 
 function safeInteger(value: unknown, name: string): number {
   const result = Number(value);
-
   if (!Number.isSafeInteger(result) || result < 1) {
     throw new ApiError(`Invalid ${name}`, 401);
   }
-
   return result;
 }
 
-function workerIdentity(
-  repositoryId: number,
-  runId: number,
-  attempt: number
-): string {
+function workerIdentity(repositoryId: number, runId: number, attempt: number): string {
   return `gha-${repositoryId}-${runId}-${attempt}`;
 }
 
-function getSupabaseClient() {
+function getSupabaseClient(): WorkerDb {
   const supabaseUrl = Deno.env.get("SUPABASE_URL");
-
   let secretKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
-
   const secretKeysRaw = Deno.env.get("SUPABASE_SECRET_KEYS");
 
   if (secretKeysRaw) {
     try {
-      const parsed = JSON.parse(secretKeysRaw);
-
+      const parsed: unknown = JSON.parse(secretKeysRaw);
       if (isObject(parsed) && typeof parsed.default === "string") {
         secretKey = parsed.default;
       }
@@ -145,7 +163,7 @@ function getSupabaseClient() {
     throw new Error("Supabase server credentials are unavailable");
   }
 
-  return createClient(supabaseUrl, secretKey, {
+  return createClient<any, "public">(supabaseUrl, secretKey, {
     auth: {
       persistSession: false,
       autoRefreshToken: false
@@ -153,22 +171,24 @@ function getSupabaseClient() {
   });
 }
 
+// Convert typed-array views into a standalone ArrayBuffer accepted by WebCrypto.
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
 // ============================================================
 // GITHUB OIDC IDENTITY
 // ============================================================
 
-async function verifyGitHubIdentity(
-  req: Request
-): Promise<GitHubIdentity> {
+async function verifyGitHubIdentity(req: Request): Promise<GitHubIdentity> {
   const authorization = req.headers.get("authorization") ?? "";
   const token = authorization.match(/^Bearer\s+(.+)$/i)?.[1];
 
-  if (!token) {
-    throw new ApiError("Missing GitHub OIDC token", 401);
-  }
+  if (!token) throw new ApiError("Missing GitHub OIDC token", 401);
 
   let payload;
-
   try {
     const verified = await jwtVerify(token, jwks, {
       issuer: ISSUER,
@@ -176,31 +196,17 @@ async function verifyGitHubIdentity(
       algorithms: ["RS256"],
       clockTolerance: 5
     });
-
     payload = verified.payload;
   } catch {
     throw new ApiError("GitHub OIDC verification failed", 401);
   }
 
-  const repositoryId = safeInteger(
-    payload.repository_id,
-    "repository_id"
-  );
-
-  const ownerId = safeInteger(
-    payload.repository_owner_id,
-    "repository_owner_id"
-  );
-
+  const repositoryId = safeInteger(payload.repository_id, "repository_id");
+  const ownerId = safeInteger(payload.repository_owner_id, "repository_owner_id");
   const runId = safeInteger(payload.run_id, "run_id");
   const runAttempt = safeInteger(payload.run_attempt, "run_attempt");
-
   const repository = requiredString(payload.repository, "repository");
-  const repositoryOwner = requiredString(
-    payload.repository_owner,
-    "repository_owner"
-  );
-
+  const repositoryOwner = requiredString(payload.repository_owner, "repository_owner");
   const ref = requiredString(payload.ref, "ref");
   const workflowRef = requiredString(payload.workflow_ref, "workflow_ref");
   const eventName = requiredString(payload.event_name, "event_name");
@@ -209,7 +215,6 @@ async function verifyGitHubIdentity(
   if (!/^[a-f0-9]{40}$/i.test(sha)) {
     throw new ApiError("Invalid GitHub commit SHA", 401);
   }
-
   if (eventName !== "workflow_dispatch") {
     throw new ApiError("GitHub workflow event is not permitted", 403);
   }
@@ -231,18 +236,16 @@ async function verifyGitHubIdentity(
 
 // ============================================================
 // VERIFIED REPOSITORY -> BOT INSTANCE
-// Includes active repository alias verification.
+// Resolve the active alias, then verify its canonical repository row.
 // ============================================================
 
 async function verifyRepository(
-  db: ReturnType<typeof createClient>,
+  db: WorkerDb,
   identity: GitHubIdentity
-) {
+): Promise<{ repo: VerifiedRepository; bot: VerifiedBot }> {
   const { data: repositoryAlias, error: aliasError } = await db
     .from("jarvis_bot_github_repository_ids")
-    .select(
-      "repository_record_id, github_repository_id, github_owner_id, full_name, is_active"
-    )
+    .select("repository_record_id,github_repository_id,github_owner_id,full_name,is_active")
     .eq("github_repository_id", identity.repositoryId)
     .eq("github_owner_id", identity.ownerId)
     .eq("full_name", identity.repository)
@@ -250,12 +253,8 @@ async function verifyRepository(
     .maybeSingle();
 
   if (aliasError) throw aliasError;
-
   if (!repositoryAlias) {
-    throw new ApiError(
-      "Repository is not verified for this Bot",
-      403
-    );
+    throw new ApiError("Repository is not verified for this Bot", 403);
   }
 
   const { data: repo, error } = await db
@@ -280,37 +279,25 @@ async function verifyRepository(
     .maybeSingle();
 
   if (error) throw error;
-
   if (!repo) {
-    throw new ApiError(
-      "Repository is not verified for this Bot",
-      403
-    );
+    throw new ApiError("Repository is not verified for this Bot", 403);
   }
 
   if (
     repo.owner.toLowerCase() !== identity.repositoryOwner.toLowerCase() ||
     repo.repository_name !== identity.repository.split("/")[1]
   ) {
-    throw new ApiError(
-      "GitHub repository ownership mismatch",
-      403
-    );
+    throw new ApiError("GitHub repository ownership mismatch", 403);
   }
 
   const expectedRef = `refs/heads/${repo.default_branch}`;
-
-  const expectedWorkflowRef =
-    `${repo.full_name}/${repo.workflow_path}@${expectedRef}`;
+  const expectedWorkflowRef = `${repo.full_name}/${repo.workflow_path}@${expectedRef}`;
 
   if (
     identity.ref !== expectedRef ||
     identity.workflowRef !== expectedWorkflowRef
   ) {
-    throw new ApiError(
-      "Branch or workflow does not match verified repository",
-      403
-    );
+    throw new ApiError("Branch or workflow does not match verified repository", 403);
   }
 
   const { data: bot, error: botError } = await db
@@ -321,12 +308,11 @@ async function verifyRepository(
     .maybeSingle();
 
   if (botError) throw botError;
-
   if (!bot || ["stopped", "error"].includes(bot.status)) {
     throw new ApiError("Bot instance is not available", 409);
   }
 
-  return { repo, bot };
+  return { repo: repo as VerifiedRepository, bot: bot as VerifiedBot };
 }
 
 // ============================================================
@@ -334,10 +320,10 @@ async function verifyRepository(
 // ============================================================
 
 async function verifyRun(
-  db: ReturnType<typeof createClient>,
+  db: WorkerDb,
   identity: GitHubIdentity,
-  repo: Record<string, unknown>
-) {
+  repo: VerifiedRepository
+): Promise<VerifiedRun> {
   const { data: run, error } = await db
     .from("jarvis_bot_worker_runs")
     .select(`
@@ -359,7 +345,6 @@ async function verifyRun(
     .maybeSingle();
 
   if (error) throw error;
-
   if (!run) {
     throw new ApiError("Authorized GitHub run record was not found", 403);
   }
@@ -377,7 +362,7 @@ async function verifyRun(
     throw new ApiError("GitHub run identity mismatch", 403);
   }
 
-  return run;
+  return run as VerifiedRun;
 }
 
 // ============================================================
@@ -385,20 +370,14 @@ async function verifyRun(
 // ============================================================
 
 async function verifyLease(
-  db: ReturnType<typeof createClient>,
-  run: Record<string, unknown>,
+  db: WorkerDb,
+  run: VerifiedRun,
   identity: GitHubIdentity,
   allowExpired = false
 ) {
   const { data: control, error } = await db
     .from("jarvis_bot_worker_control")
-    .select(`
-      worker_status,
-      lease_owner,
-      active_run_id,
-      lease_expires_at,
-      stop_requested
-    `)
+    .select("worker_status,lease_owner,active_run_id,lease_expires_at,stop_requested")
     .eq("bot_id", run.bot_id)
     .maybeSingle();
 
@@ -416,7 +395,6 @@ async function verifyLease(
   const expiresAt = control.lease_expires_at
     ? new Date(control.lease_expires_at).getTime()
     : 0;
-
   const expired = !Number.isFinite(expiresAt) || expiresAt <= Date.now();
 
   if (expired && !allowExpired) {
@@ -430,10 +408,7 @@ async function verifyLease(
 // SESSION RESOLUTION
 // ============================================================
 
-async function getBotSession(
-  db: ReturnType<typeof createClient>,
-  botId: string
-) {
+async function getBotSession(db: WorkerDb, botId: string) {
   const { data: session, error } = await db
     .from("jarvis_bot_session_state")
     .select("bot_id,session_id,status")
@@ -441,7 +416,6 @@ async function getBotSession(
     .maybeSingle();
 
   if (error) throw error;
-
   if (!session || !session.session_id || session.status === "logged_out") {
     throw new ApiError("WhatsApp session is not available", 409);
   }
@@ -452,79 +426,59 @@ async function getBotSession(
 // ============================================================
 // AES-256-GCM ENCRYPTION
 // Compatible with Railway Worker Base64 fields.
-// Encryption key is cached per Edge Function isolate.
 // ============================================================
 
 let encryptionKeyPromise: Promise<CryptoKey> | null = null;
 
 async function getEncryptionKey(): Promise<CryptoKey> {
-  if (encryptionKeyPromise) {
-    return await encryptionKeyPromise;
-  }
+  if (encryptionKeyPromise) return await encryptionKeyPromise;
 
   const hex = Deno.env.get("JARVIS_SESSION_ENCRYPTION_KEY") ?? "";
-
   if (!/^[a-fA-F0-9]{64}$/.test(hex)) {
     throw new Error("Session encryption key is not configured correctly");
   }
 
   const bytes = new Uint8Array(
-    hex.match(/.{2}/g)!.map(part => parseInt(part, 16))
+    hex.match(/.{2}/g)!.map((part) => parseInt(part, 16))
   );
-
   const pendingKey = crypto.subtle.importKey(
     "raw",
-    bytes,
+    toArrayBuffer(bytes),
     { name: "AES-GCM" },
     false,
     ["encrypt", "decrypt"]
   );
 
   encryptionKeyPromise = pendingKey;
-
   try {
     return await pendingKey;
   } catch (error) {
-    if (encryptionKeyPromise === pendingKey) {
-      encryptionKeyPromise = null;
-    }
-
+    if (encryptionKeyPromise === pendingKey) encryptionKeyPromise = null;
     throw error;
   }
 }
 
 function decodeBase64(value: string): Uint8Array {
   const binary = atob(value);
-
-  return Uint8Array.from(
-    binary,
-    character => character.charCodeAt(0)
-  );
+  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
 }
 
 function encodeBase64(value: Uint8Array): string {
   let binary = "";
-
-  for (const byte of value) {
-    binary += String.fromCharCode(byte);
-  }
-
+  for (const byte of value) binary += String.fromCharCode(byte);
   return btoa(binary);
 }
 
 async function encryptRecord(value: string) {
   const key = await getEncryptionKey();
   const iv = crypto.getRandomValues(new Uint8Array(12));
+  const plaintext = new TextEncoder().encode(value);
 
   const encrypted = new Uint8Array(
     await crypto.subtle.encrypt(
-      {
-        name: "AES-GCM",
-        iv,
-        tagLength: 128
-      },
+      { name: "AES-GCM", iv: toArrayBuffer(iv), tagLength: 128 },
       key,
-      new TextEncoder().encode(value)
+      toArrayBuffer(plaintext)
     )
   );
 
@@ -541,7 +495,6 @@ async function decryptRecord(row: {
   auth_tag: string;
 }): Promise<string> {
   const key = await getEncryptionKey();
-
   const iv = decodeBase64(row.iv);
   const ciphertext = decodeBase64(row.ciphertext);
   const authTag = decodeBase64(row.auth_tag);
@@ -555,13 +508,9 @@ async function decryptRecord(row: {
   combined.set(authTag, ciphertext.length);
 
   const decrypted = await crypto.subtle.decrypt(
-    {
-      name: "AES-GCM",
-      iv,
-      tagLength: 128
-    },
+    { name: "AES-GCM", iv: toArrayBuffer(iv), tagLength: 128 },
     key,
-    combined
+    toArrayBuffer(combined)
   );
 
   return new TextDecoder().decode(decrypted);
@@ -569,15 +518,10 @@ async function decryptRecord(row: {
 
 // ============================================================
 // AUTH SNAPSHOT - BOT-SPECIFIC
-// Parallel decryption per database page.
 // ============================================================
 
-async function getAuthSnapshot(
-  db: ReturnType<typeof createClient>,
-  botId: string
-) {
+async function getAuthSnapshot(db: WorkerDb, botId: string) {
   const session = await getBotSession(db, botId);
-
   const rows: Array<{
     record_type: string;
     key_type: string;
@@ -599,7 +543,6 @@ async function getAuthSnapshot(
       .range(offset, offset + PAGE_SIZE - 1);
 
     if (error) throw error;
-
     const page = data ?? [];
 
     if (rows.length + page.length > MAX_AUTH_RECORDS) {
@@ -607,7 +550,7 @@ async function getAuthSnapshot(
     }
 
     const decryptedPage = await Promise.all(
-      page.map(async row => ({
+      page.map(async (row) => ({
         record_type: row.record_type,
         key_type: row.key_type,
         key_id: row.key_id,
@@ -616,17 +559,14 @@ async function getAuthSnapshot(
     );
 
     rows.push(...decryptedPage);
-
     if (page.length < PAGE_SIZE) break;
-
     offset += PAGE_SIZE;
   }
 
-  const creds = rows.find(
-    row =>
-      row.record_type === "creds" &&
-      row.key_type === "creds" &&
-      row.key_id === "main"
+  const creds = rows.find((row) =>
+    row.record_type === "creds" &&
+    row.key_type === "creds" &&
+    row.key_id === "main"
   );
 
   if (!creds) {
@@ -637,8 +577,8 @@ async function getAuthSnapshot(
     session_id: session.session_id,
     creds: creds.value,
     keys: rows
-      .filter(row => row.record_type === "key")
-      .map(row => ({
+      .filter((row) => row.record_type === "key")
+      .map((row) => ({
         key_type: row.key_type,
         key_id: row.key_id,
         value: row.value
@@ -648,11 +588,10 @@ async function getAuthSnapshot(
 
 // ============================================================
 // AUTH WRITE - BOT-SPECIFIC
-// Parallel encryption and grouped key deletions.
 // ============================================================
 
 async function writeAuthRecords(
-  db: ReturnType<typeof createClient>,
+  db: WorkerDb,
   botId: string,
   records: unknown
 ) {
@@ -661,15 +600,11 @@ async function writeAuthRecords(
   }
 
   const session = await getBotSession(db, botId);
-
   const validatedRecords: AuthWriteRecord[] = [];
   const deletions: AuthWriteRecord[] = [];
 
   for (const raw of records) {
-    if (!isObject(raw)) {
-      throw new ApiError("Invalid Auth State record", 400);
-    }
-
+    if (!isObject(raw)) throw new ApiError("Invalid Auth State record", 400);
     const record = raw as unknown as AuthWriteRecord;
 
     if (
@@ -699,7 +634,6 @@ async function writeAuthRecords(
       if (record.record_type !== "key") {
         throw new ApiError("Invalid Auth State deletion", 403);
       }
-
       deletions.push(record);
       continue;
     }
@@ -715,11 +649,9 @@ async function writeAuthRecords(
   }
 
   const savedAt = new Date().toISOString();
-
   const encryptedRecords = await Promise.all(
-    validatedRecords.map(async record => {
+    validatedRecords.map(async (record) => {
       const encrypted = await encryptRecord(record.value!);
-
       return {
         bot_id: botId,
         session_id: session.session_id,
@@ -740,29 +672,22 @@ async function writeAuthRecords(
       .upsert(encryptedRecords, {
         onConflict: "bot_id,session_id,record_type,key_type,key_id"
       });
-
     if (error) throw error;
   }
 
-  // Preserve the original upsert-then-delete ordering.
-  // This also preserves behavior when one batch contains
-  // both an upsert and deletion for the same key.
+  // Keep upsert-before-delete ordering.
   const deletionsByType = new Map<string, Set<string>>();
-
   for (const record of deletions) {
     let keyIds = deletionsByType.get(record.key_type);
-
     if (!keyIds) {
       keyIds = new Set<string>();
       deletionsByType.set(record.key_type, keyIds);
     }
-
     keyIds.add(record.key_id);
   }
 
   for (const [keyType, keyIds] of deletionsByType) {
     const ids = [...keyIds];
-
     if (ids.length === 0) continue;
 
     const { error } = await db
@@ -799,9 +724,9 @@ async function writeAuthRecords(
 // ============================================================
 
 async function handleHeartbeat(
-  db: ReturnType<typeof createClient>,
+  db: WorkerDb,
   identity: GitHubIdentity,
-  bot: Record<string, unknown>
+  bot: VerifiedBot
 ) {
   const { data: renewed, error } = await db.rpc(
     "jarvis_renew_bot_worker_lease",
@@ -813,7 +738,6 @@ async function handleHeartbeat(
   );
 
   if (error) throw error;
-
   if (renewed !== true) {
     throw new ApiError("Worker lease renewal failed", 409);
   }
@@ -825,7 +749,6 @@ async function handleHeartbeat(
     .maybeSingle();
 
   if (controlError) throw controlError;
-
   if (
     !control ||
     control.lease_owner !== identity.workerId ||
@@ -845,7 +768,7 @@ async function handleHeartbeat(
 // ============================================================
 
 async function updateSessionStatus(
-  db: ReturnType<typeof createClient>,
+  db: WorkerDb,
   botId: string,
   body: Record<string, unknown>
 ) {
@@ -866,7 +789,6 @@ async function updateSessionStatus(
 
   const session = await getBotSession(db, botId);
   const now = new Date().toISOString();
-
   const update: Record<string, unknown> = {
     status: body.status,
     updated_at: now
@@ -874,7 +796,6 @@ async function updateSessionStatus(
 
   if (body.status === "connected") {
     update.connected_at = now;
-
     if (body.account_jid !== undefined && body.account_jid !== null) {
       if (
         typeof body.account_jid !== "string" ||
@@ -882,14 +803,11 @@ async function updateSessionStatus(
       ) {
         throw new ApiError("Invalid account identifier", 400);
       }
-
       update.account_jid = body.account_jid;
     }
   }
 
-  if (body.status === "logged_out") {
-    update.account_jid = null;
-  }
+  if (body.status === "logged_out") update.account_jid = null;
 
   const { data, error } = await db
     .from("jarvis_bot_session_state")
@@ -900,7 +818,6 @@ async function updateSessionStatus(
     .maybeSingle();
 
   if (error) throw error;
-
   if (!data) {
     throw new ApiError("WhatsApp session state row was not found", 409);
   }
@@ -910,14 +827,12 @@ async function updateSessionStatus(
       .from("jarvis_bot_instances")
       .update({
         status: "running",
-        account_jid:
-          typeof body.account_jid === "string"
-            ? body.account_jid
-            : null,
+        account_jid: typeof body.account_jid === "string"
+          ? body.account_jid
+          : null,
         updated_at: now
       })
       .eq("id", botId);
-
     if (botError) throw botError;
   }
 
@@ -930,14 +845,10 @@ async function updateSessionStatus(
         updated_at: now
       })
       .eq("id", botId);
-
     if (botError) throw botError;
   }
 
-  return {
-    updated: true,
-    status: body.status
-  };
+  return { updated: true, status: body.status };
 }
 
 // ============================================================
@@ -945,14 +856,13 @@ async function updateSessionStatus(
 // ============================================================
 
 async function releaseWorker(
-  db: ReturnType<typeof createClient>,
-  run: Record<string, unknown>,
+  db: WorkerDb,
+  run: VerifiedRun,
   identity: GitHubIdentity,
-  bot: Record<string, unknown>,
+  bot: VerifiedBot,
   body: Record<string, unknown>
 ) {
-  const finalStatus =
-    body.final_status === "error" ? "error" : "idle";
+  const finalStatus = body.final_status === "error" ? "error" : "idle";
 
   await verifyLease(db, run, identity, true);
 
@@ -966,22 +876,19 @@ async function releaseWorker(
   );
 
   if (error) throw error;
-
   if (released !== true) {
     throw new ApiError("Worker lease release failed", 409);
   }
 
   const now = new Date().toISOString();
-
   const { error: runError } = await db
     .from("jarvis_bot_worker_runs")
     .update({
       status: finalStatus === "error" ? "failed" : "completed",
       finished_at: now,
-      error_message:
-        finalStatus === "error"
-          ? "Worker stopped after an error"
-          : null
+      error_message: finalStatus === "error"
+        ? "Worker stopped after an error"
+        : null
     })
     .eq("id", run.id)
     .eq("bot_id", bot.id)
@@ -989,10 +896,7 @@ async function releaseWorker(
 
   if (runError) throw runError;
 
-  return {
-    released: true,
-    final_status: finalStatus
-  };
+  return { released: true, final_status: finalStatus };
 }
 
 // ============================================================
@@ -1010,20 +914,14 @@ const SAFE_SETTING_KEYS = new Set([
   "allowed_groups"
 ]);
 
-async function getSafeSettings(
-  db: ReturnType<typeof createClient>,
-  botId: string
-) {
+async function getSafeSettings(db: WorkerDb, botId: string) {
   const { data, error } = await db
     .from("jarvis_bot_instance_settings")
     .select("setting_key,setting_value")
     .eq("bot_id", botId);
 
   if (error) throw error;
-
-  return (data ?? []).filter(
-    row => SAFE_SETTING_KEYS.has(row.setting_key)
-  );
+  return (data ?? []).filter((row) => SAFE_SETTING_KEYS.has(row.setting_key));
 }
 
 // ============================================================
@@ -1034,16 +932,11 @@ async function getSafeSettings(
 const CINESUBZ_API_BASE = (
   Deno.env.get("MOCHI_API_BASE") ?? "https://mochi-apis.koyeb.app"
 ).replace(/\/+$/, "");
-
 const CINESUBZ_MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
 
 function getMochiApiKey(): string {
   const key = Deno.env.get("MOCHI_API_KEY")?.trim();
-
-  if (!key) {
-    throw new ApiError("CineSubz API is not configured", 503);
-  }
-
+  if (!key) throw new ApiError("CineSubz API is not configured", 503);
   return key;
 }
 
@@ -1053,7 +946,6 @@ function validateCineSubzUrl(value: unknown, name = "url"): string {
   }
 
   let parsed: URL;
-
   try {
     parsed = new URL(value);
   } catch {
@@ -1061,7 +953,6 @@ function validateCineSubzUrl(value: unknown, name = "url"): string {
   }
 
   const host = parsed.hostname.toLowerCase();
-
   if (
     parsed.protocol !== "https:" ||
     !(host === "cinesubz.net" || host.endsWith(".cinesubz.net")) ||
@@ -1069,7 +960,7 @@ function validateCineSubzUrl(value: unknown, name = "url"): string {
     parsed.password ||
     parsed.port
   ) {
-    throw new ApiError("Untrusted CineSubz " + name, 400);
+    throw new ApiError(`Untrusted CineSubz ${name}`, 400);
   }
 
   return parsed.toString();
@@ -1091,24 +982,19 @@ async function cinesubzRequest(
 
   if (action === "cinesubz_search") {
     const query = typeof body.query === "string" ? body.query.trim() : "";
-
     if (query.length < 1 || query.length > 150) {
       throw new ApiError("Search query must be 1-150 characters", 400);
     }
-
     path = "/api/movie/cinesubz/search";
     params.set("q", query);
     params.set("filter", "all");
   } else if (action === "cinesubz_info") {
-    const movieUrl = validateCineSubzUrl(body.url, "movie URL");
-
     path = "/api/movie/cinesubz/info";
-    params.set("url", movieUrl);
+    params.set("url", validateCineSubzUrl(body.url, "movie URL"));
   } else {
-    const qualityUrl = validateCineSubzUrl(body.url, "quality URL");
-
     path = "/api/movie/cinesubz/download";
-    params.set("url", encodeURIComponent(qualityUrl));
+    // URLSearchParams performs the required URL encoding itself.
+    params.set("url", validateCineSubzUrl(body.url, "quality URL"));
     params.set("type", "movie");
   }
 
@@ -1117,7 +1003,6 @@ async function cinesubzRequest(
   endpoint.searchParams.set("api_key", apiKey);
 
   let response: Response;
-
   try {
     response = await fetch(endpoint.toString(), {
       method: "GET",
@@ -1142,20 +1027,13 @@ async function cinesubzRequest(
     );
   }
 
-  const contentLength = Number(
-    response.headers.get("content-length") ?? "0"
-  );
-
-  if (
-    Number.isFinite(contentLength) &&
-    contentLength > CINESUBZ_MAX_RESPONSE_BYTES
-  ) {
+  const contentLength = Number(response.headers.get("content-length") ?? "0");
+  if (Number.isFinite(contentLength) && contentLength > CINESUBZ_MAX_RESPONSE_BYTES) {
     await response.body?.cancel();
     throw new ApiError("CineSubz response is too large", 502);
   }
 
   let raw: string;
-
   try {
     raw = await response.text();
   } catch {
@@ -1170,7 +1048,6 @@ async function cinesubzRequest(
   }
 
   let result: unknown;
-
   try {
     result = JSON.parse(raw);
   } catch {
@@ -1195,24 +1072,19 @@ async function cinesubzRequest(
 // REQUEST BODY LIMITS
 // ============================================================
 
-async function readRequestBody(
-  req: Request
-): Promise<Record<string, unknown>> {
+async function readRequestBody(req: Request): Promise<Record<string, unknown>> {
   const contentLengthHeader = req.headers.get("content-length");
 
   if (contentLengthHeader !== null) {
     if (!/^\d+$/.test(contentLengthHeader)) {
       throw new ApiError("Invalid Content-Length header", 400);
     }
-
     if (Number(contentLengthHeader) > MAX_REQUEST_BYTES) {
       throw new ApiError("Request body is too large", 413);
     }
   }
 
-  if (!req.body) {
-    throw new ApiError("Request body is missing", 400);
-  }
+  if (!req.body) throw new ApiError("Request body is missing", 400);
 
   const reader = req.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -1221,16 +1093,13 @@ async function readRequestBody(
   try {
     while (true) {
       const { done, value } = await reader.read();
-
       if (done) break;
-
       totalBytes += value.byteLength;
 
       if (totalBytes > MAX_REQUEST_BYTES) {
         await reader.cancel();
         throw new ApiError("Request body is too large", 413);
       }
-
       chunks.push(value);
     }
   } finally {
@@ -1239,26 +1108,19 @@ async function readRequestBody(
 
   const bytes = new Uint8Array(totalBytes);
   let offset = 0;
-
   for (const chunk of chunks) {
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
 
   let body: unknown;
-
   try {
-    body = JSON.parse(
-      new TextDecoder("utf-8", { fatal: true }).decode(bytes)
-    );
+    body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   } catch {
     throw new ApiError("Invalid JSON request body", 400);
   }
 
-  if (!isObject(body)) {
-    throw new ApiError("Invalid request body", 400);
-  }
-
+  if (!isObject(body)) throw new ApiError("Invalid request body", 400);
   return body;
 }
 
@@ -1270,33 +1132,16 @@ Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
   }
-
-  if (req.method !== "POST") {
-    return failure("Method not allowed", 405);
-  }
+  if (req.method !== "POST") return failure("Method not allowed", 405);
 
   try {
-    // 1. Verify GitHub OIDC identity.
     const identity = await verifyGitHubIdentity(req);
-
-    // 2. Create trusted Supabase admin client.
     const db = getSupabaseClient();
-
-    // 3. Resolve verified repository and Bot instance.
     const { repo, bot } = await verifyRepository(db, identity);
-
-    // 4. Verify the exact GitHub run.
     const run = await verifyRun(db, identity, repo);
-
-    // 5. Parse the request.
     const body = await readRequestBody(req);
 
-    const action = requiredString(
-      body.action,
-      "action",
-      400
-    ) as ApiAction;
-
+    const action = requiredString(body.action, "action", 400) as ApiAction;
     const allowedActions: ApiAction[] = [
       "heartbeat",
       "release",
@@ -1316,46 +1161,32 @@ Deno.serve(async (req: Request) => {
       throw new ApiError("Unknown worker action", 400);
     }
 
-    // 6. Verify this Bot's lease.
     if (action !== "release") {
       await verifyLease(db, run, identity, false);
     }
 
-    // 7. Handle requested action.
     if (action === "heartbeat") {
-      return success(
-        await handleHeartbeat(db, identity, bot)
-      );
+      return success(await handleHeartbeat(db, identity, bot));
     }
 
     if (action === "release") {
-      return success(
-        await releaseWorker(db, run, identity, bot, body)
-      );
+      return success(await releaseWorker(db, run, identity, bot, body));
     }
 
     if (action === "session_status") {
-      return success(
-        await updateSessionStatus(db, bot.id, body)
-      );
+      return success(await updateSessionStatus(db, bot.id, body));
     }
 
     if (action === "auth_snapshot") {
-      return success(
-        await getAuthSnapshot(db, bot.id)
-      );
+      return success(await getAuthSnapshot(db, bot.id));
     }
 
     if (action === "auth_write") {
-      return success(
-        await writeAuthRecords(db, bot.id, body.records)
-      );
+      return success(await writeAuthRecords(db, bot.id, body.records));
     }
 
     if (action === "get_settings") {
-      return success(
-        await getSafeSettings(db, bot.id)
-      );
+      return success(await getSafeSettings(db, bot.id));
     }
 
     if (
@@ -1377,7 +1208,6 @@ Deno.serve(async (req: Request) => {
     }
 
     throw new ApiError("Unsupported worker action", 400);
-
   } catch (error) {
     if (error instanceof ApiError) {
       return failure(error.message, error.status);
