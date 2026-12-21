@@ -22,12 +22,14 @@ import {
 
 import { settingCommand } from "./plugins/setting.js";
 import { pingCommand } from "./plugins/ping.js";
+
 import {
   aliveCommand,
   helpCommand,
   infoCommand,
   uptimeCommand
 } from "./plugins/system.js";
+
 import {
   forward2Command,
   forwardCommand,
@@ -177,7 +179,9 @@ async function dispatchCommand(
       return;
 
     case ".alive":
-      if (args.length === 0) await aliveCommand(context);
+      if (args.length === 0) {
+        await aliveCommand(context);
+      }
       return;
 
     case ".help":
@@ -185,19 +189,27 @@ async function dispatchCommand(
       return;
 
     case ".info":
-      if (args.length === 0) await infoCommand(context);
+      if (args.length === 0) {
+        await infoCommand(context);
+      }
       return;
 
     case ".uptime":
-      if (args.length === 0) await uptimeCommand(context);
+      if (args.length === 0) {
+        await uptimeCommand(context);
+      }
       return;
 
     case ".jid":
-      if (args.length === 0) await jidCommand(context);
+      if (args.length === 0) {
+        await jidCommand(context);
+      }
       return;
 
     case ".owner":
-      if (args.length === 0) await ownerCommand(context);
+      if (args.length === 0) {
+        await ownerCommand(context);
+      }
       return;
 
     case ".forward":
@@ -344,6 +356,7 @@ export async function startBot(
   const activeSenders = new Set<string>();
   const lastCommandAt = new Map<string, number>();
   const duplicateCommands = new Map<string, number>();
+
   let activeCommandCount = 0;
 
   socket.ev.on("messages.upsert", ({ messages, type }) => {
@@ -354,82 +367,158 @@ export async function startBot(
         if (stopping || !message.message) return;
 
         const jid = message.key.remoteJid;
-        if (!jid || jid.endsWith("@broadcast") || jid === "status@broadcast") return;
+
+        if (
+          !jid ||
+          jid.endsWith("@broadcast") ||
+          jid === "status@broadcast"
+        ) {
+          return;
+        }
 
         const accountJid = socket.user?.id
           ? jidNormalizedUser(socket.user.id)
           : undefined;
+
         const isSelfChat = Boolean(
-          accountJid && jid.endsWith("@s.whatsapp.net") &&
+          accountJid &&
+          jid.endsWith("@s.whatsapp.net") &&
           jidNormalizedUser(jid) === accountJid
         );
 
+        // Ignore messages sent by the bot in all chats
+        // except the owner's personal self-chat.
         if (message.key.fromMe && !isSelfChat) return;
 
         const sender = message.key.fromMe && isSelfChat
           ? accountJid!
           : getSenderJid(message, jid);
+
         const body = extractMessageBody(message);
+
         if (!body) return;
 
         const startedAt = Date.now();
         const senderKey = JSON.stringify([jid, sender]);
 
         if (body.startsWith(".")) {
-          if (activeSenders.has(senderKey) || activeCommandCount >= 3) return;
+          // No queue: ignore if this sender already has
+          // an active command or global capacity is full.
+          if (
+            activeSenders.has(senderKey) ||
+            activeCommandCount >= 3
+          ) {
+            return;
+          }
 
           const now = Date.now();
+
           const lastAt = lastCommandAt.get(senderKey) ?? 0;
+
           if (now - lastAt < 2000) return;
 
-          const fingerprint = `${senderKey}:${body.trim().toLowerCase()}`;
-          const duplicateAt = duplicateCommands.get(fingerprint) ?? 0;
+          const fingerprint =
+            `${senderKey}:${body.trim().toLowerCase()}`;
+
+          const duplicateAt =
+            duplicateCommands.get(fingerprint) ?? 0;
+
           if (now - duplicateAt < 3000) return;
 
           lastCommandAt.set(senderKey, now);
           duplicateCommands.set(fingerprint, now);
+
           activeSenders.add(senderKey);
           activeCommandCount++;
 
+          // Periodic map cleanup.
           for (const [key, timestamp] of duplicateCommands) {
-            if (now - timestamp > 30_000) duplicateCommands.delete(key);
+            if (now - timestamp > 30_000) {
+              duplicateCommands.delete(key);
+            }
           }
+
           for (const [key, timestamp] of lastCommandAt) {
-            if (now - timestamp > 60_000) lastCommandAt.delete(key);
+            if (now - timestamp > 60_000) {
+              lastCommandAt.delete(key);
+            }
           }
 
           try {
-            await socket.sendMessage(jid, {
-              react: { text: "🚀", key: message.key }
+            // Reaction must never block command execution.
+            void socket.sendMessage(jid, {
+              react: {
+                text: "🚀",
+                key: message.key
+              }
             }).catch(error => {
-              console.warn("Command receipt reaction failed:", error);
+              console.warn(
+                "Command receipt reaction failed:",
+                error
+              );
             });
 
-            await dispatchCommand(socket, message, jid, sender, startedAt, body);
+            await dispatchCommand(
+              socket,
+              message,
+              jid,
+              sender,
+              startedAt,
+              body
+            );
           } finally {
-            await socket.sendMessage(jid, {
-              react: { text: "", key: message.key }
+            // Reaction removal must never delay the command.
+            void socket.sendMessage(jid, {
+              react: {
+                text: "",
+                key: message.key
+              }
             }).catch(error => {
-              console.warn("Command receipt reaction removal failed:", error);
+              console.warn(
+                "Command receipt reaction removal failed:",
+                error
+              );
             });
+
             activeSenders.delete(senderKey);
-            activeCommandCount = Math.max(0, activeCommandCount - 1);
+
+            activeCommandCount = Math.max(
+              0,
+              activeCommandCount - 1
+            );
           }
+
           return;
         }
 
-        const menuHandled = await handleMenuReply(socket, message, jid, sender);
+        const menuHandled = await handleMenuReply(
+          socket,
+          message,
+          jid,
+          sender
+        );
+
         if (menuHandled) return;
 
-        await handleCineSubzReply(socket, message, jid, sender);
+        await handleCineSubzReply(
+          socket,
+          message,
+          jid,
+          sender
+        );
       })();
 
       activeHandlers.add(task);
+
       void task.then(
         () => activeHandlers.delete(task),
         error => {
           activeHandlers.delete(task);
-          console.error("Message handler failed:", error);
+
+          console.error(
+            "Message handler failed:",
+            error
+          );
         }
       );
     }
@@ -444,6 +533,7 @@ export async function startBot(
       stopping = true;
 
       await Promise.all([...activeHandlers]);
+
       await waitForCineSubzDeliveries();
 
       if (!closed) {
