@@ -1,6 +1,7 @@
 
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
 import { createRemoteJWKSet, jwtVerify } from "npm:jose@5.9.6";
+import { handleMovieDeliveryAction } from "./delivery-tasks.ts";
 
 const ISSUER = "https://token.actions.githubusercontent.com";
 const AUDIENCE = "jarvis-main-bot";
@@ -32,7 +33,10 @@ type ApiAction =
   | "get_settings"
   | "cinesubz_search"
   | "cinesubz_info"
-  | "cinesubz_download";
+  | "cinesubz_download"
+  | "create_movie_delivery_task"
+  | "claim_movie_delivery_task"
+  | "update_movie_delivery_task";
 
 type GitHubIdentity = {
   repositoryId: number;
@@ -1226,7 +1230,10 @@ Deno.serve(async (req: Request) => {
       "get_settings",
       "cinesubz_search",
       "cinesubz_info",
-      "cinesubz_download"
+      "cinesubz_download",
+      "create_movie_delivery_task",
+      "claim_movie_delivery_task",
+      "update_movie_delivery_task"
     ];
 
     if (!allowedActions.includes(action)) {
@@ -1276,6 +1283,16 @@ Deno.serve(async (req: Request) => {
     }
 
     if (
+      action === "create_movie_delivery_task" ||
+      action === "claim_movie_delivery_task" ||
+      action === "update_movie_delivery_task"
+    ) {
+      return success(
+        await handleMovieDeliveryAction(db, identity, bot, action, body)
+      );
+    }
+
+    if (
       action === "cinesubz_search" ||
       action === "cinesubz_info" ||
       action === "cinesubz_download"
@@ -1287,6 +1304,17 @@ Deno.serve(async (req: Request) => {
 
   } catch (error) {
     if (error instanceof ApiError) {
+      return failure(error.message, error.status);
+    }
+
+    if (
+      error instanceof Error &&
+      "status" in error &&
+      typeof error.status === "number" &&
+      Number.isInteger(error.status) &&
+      error.status >= 400 &&
+      error.status <= 599
+    ) {
       return failure(error.message, error.status);
     }
 
