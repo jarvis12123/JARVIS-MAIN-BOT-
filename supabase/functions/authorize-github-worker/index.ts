@@ -143,7 +143,7 @@ Deno.serve(async (req: Request) => {
       throw new Error("Invalid GitHub commit SHA");
     }
 
-    if (!["workflow_dispatch", "schedule"].includes(eventName)) {
+    if (eventName !== "workflow_dispatch") {
       return reply({
         authorized: false,
         error: "Workflow event is not permitted",
