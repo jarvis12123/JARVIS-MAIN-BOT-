@@ -1,3 +1,4 @@
+
 import { config } from "./config.js";
 import { getGitHubOidcToken } from "./github-oidc.js";
 
@@ -88,7 +89,25 @@ export type ClaimedDeliveryTask = {
   details: Record<string, unknown>;
 };
 
-export type DeliveryTaskStatus = "sending" | "sent" | "failed";
+export type DeliveryTaskStatus =
+  | "sending"
+  | "sent"
+  | "failed";
+
+const RESPONSE_BODY_LIMIT = 500;
+
+function safeResponseBody(body: string): string {
+  return body
+    .replace(
+      /Bearer\s+[^\s"'<>]+/gi,
+      "Bearer [REDACTED]"
+    )
+    .replace(
+      /("(?:access_token|token|authorization|password|secret|api_key)"\s*:\s*")[^"]*"/gi,
+      '$1[REDACTED]"'
+    )
+    .slice(0, RESPONSE_BODY_LIMIT);
+}
 
 export async function workerApi<T = unknown>(
   action: WorkerApiAction,
@@ -96,6 +115,10 @@ export async function workerApi<T = unknown>(
 ): Promise<T> {
   if (!action || typeof action !== "string") {
     throw new Error("Invalid Worker API action");
+  }
+
+  if (!config.workerApiUrl) {
+    throw new Error("Worker API URL is not configured");
   }
 
   const token = await getGitHubOidcToken();
@@ -107,29 +130,50 @@ export async function workerApi<T = unknown>(
       "Content-Type": "application/json",
       Accept: "application/json"
     },
-    body: JSON.stringify({ ...payload, action }),
+    body: JSON.stringify({
+      ...payload,
+      action
+    }),
     signal: AbortSignal.timeout(30_000),
     cache: "no-store"
   });
 
+  const responseText = await response.text();
+
   let result: WorkerApiResponse<T>;
 
   try {
-    result = await response.json() as WorkerApiResponse<T>;
+    result = JSON.parse(
+      responseText
+    ) as WorkerApiResponse<T>;
   } catch {
+    const body = safeResponseBody(responseText);
+
     throw new Error(
-      `Worker API returned invalid JSON (${response.status})`
+      `Worker API returned invalid JSON ` +
+      `(action=${action}, status=${response.status}, ` +
+      `content-type=${response.headers.get("content-type") || "unknown"}): ` +
+      `${body || "Empty response"}`
     );
   }
 
   if (!response.ok || result.success !== true) {
+    const errorMessage =
+      typeof result.error === "string" && result.error.trim()
+        ? result.error.slice(0, RESPONSE_BODY_LIMIT)
+        : `Worker API request failed (${response.status})`;
+
     throw new Error(
-      result.error || `Worker API request failed (${response.status})`
+      `Worker API error ` +
+      `(action=${action}, status=${response.status}): ` +
+      errorMessage
     );
   }
 
   if (result.data === undefined) {
-    throw new Error("Worker API response is missing data");
+    throw new Error(
+      `Worker API response is missing data (action=${action})`
+    );
   }
 
   return result.data;
@@ -190,6 +234,10 @@ export function updateMovieDeliveryTask(
 ): Promise<{ task_id: string; status: string }> {
   return workerApi(
     "update_movie_delivery_task",
-    { task_id: taskId, status, error }
+    {
+      task_id: taskId,
+      status,
+      error
+    }
   );
 }
