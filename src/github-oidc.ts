@@ -1,4 +1,41 @@
-export async function getGitHubOidcToken(): Promise<string> {
+
+let cachedToken: string | null = null;
+let cachedExpiry = 0;
+let tokenRequest: Promise<string> | null = null;
+
+const REFRESH_MARGIN_MS = 60_000;
+
+function getTokenExpiry(token: string): number {
+  const parts = token.split(".");
+
+  if (parts.length !== 3) {
+    throw new Error("Invalid GitHub OIDC token format");
+  }
+
+  try {
+    const payload = JSON.parse(
+      atob(
+        parts[1]
+          .replace(/-/g, "+")
+          .replace(/_/g, "/")
+          .padEnd(Math.ceil(parts[1].length / 4) * 4, "=")
+      )
+    ) as { exp?: number };
+
+    if (
+      typeof payload.exp !== "number" ||
+      !Number.isFinite(payload.exp)
+    ) {
+      throw new Error("Missing token expiry");
+    }
+
+    return payload.exp * 1000;
+  } catch {
+    throw new Error("Could not read GitHub OIDC token expiry");
+  }
+}
+
+async function requestNewToken(): Promise<string> {
   const requestUrl = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
   const requestToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
 
@@ -13,7 +50,8 @@ export async function getGitHubOidcToken(): Promise<string> {
     headers: {
       Authorization: `Bearer ${requestToken}`
     },
-    signal: AbortSignal.timeout(15_000)
+    signal: AbortSignal.timeout(15_000),
+    cache: "no-store"
   });
 
   if (!response.ok) {
@@ -28,5 +66,35 @@ export async function getGitHubOidcToken(): Promise<string> {
     throw new Error("GitHub OIDC token was empty");
   }
 
+  const expiry = getTokenExpiry(result.value);
+
+  if (expiry <= Date.now() + REFRESH_MARGIN_MS) {
+    throw new Error("GitHub OIDC token expires too soon");
+  }
+
+  cachedToken = result.value;
+  cachedExpiry = expiry;
+
   return result.value;
+}
+
+export async function getGitHubOidcToken(): Promise<string> {
+  if (
+    cachedToken &&
+    cachedExpiry > Date.now() + REFRESH_MARGIN_MS
+  ) {
+    return cachedToken;
+  }
+
+  if (tokenRequest) {
+    return tokenRequest;
+  }
+
+  tokenRequest = requestNewToken();
+
+  try {
+    return await tokenRequest;
+  } finally {
+    tokenRequest = null;
+  }
 }
