@@ -1,7 +1,4 @@
-import {
-  createClient,
-  type SupabaseClient
-} from "npm:@supabase/supabase-js@2.57.4";
+import type { SupabaseClient } from "npm:@supabase/supabase-js@2.57.4";
 
 export type WorkerDb = SupabaseClient<any, "public">;
 
@@ -120,73 +117,35 @@ export async function handleMovieDeliveryAction(
   if (!isUuid(taskId)) fail("Invalid delivery task ID");
 
   if (action === "claim_movie_delivery_task") {
-    const { data: before, error: readError } = await db
-      .from("jarvis_movie_delivery_tasks")
-      .select("task_id")
-      .eq("task_id", taskId)
-      .eq("bot_id", bot.id)
-      .eq("status", "queued")
-      .maybeSingle();
-
-    if (readError) throw readError;
-    if (!before) fail("Delivery task is not available to this Bot", 409);
-
-    // Database RPC must perform an atomic queued -> processing transition.
+    // One database statement performs the status transition and worker
+    // assignment together. Expired "processing" tasks may be reclaimed;
+    // "sending" tasks are deliberately never auto-reclaimed because the
+    // WhatsApp send outcome may be uncertain.
     const { data: claimed, error: claimError } = await db.rpc(
-      "claim_jarvis_movie_delivery_task",
-      { p_task_id: taskId }
+      "claim_jarvis_movie_delivery_task_atomic",
+      {
+        p_task_id: taskId,
+        p_bot_id: bot.id,
+        p_worker_id: identity.workerId
+      }
     );
 
     if (claimError) throw claimError;
-    if (claimed !== true) fail("Delivery task was already claimed", 409);
+    if (!claimed || typeof claimed !== "object" || Array.isArray(claimed)) {
+      fail("Delivery task is not available to this Bot or is already claimed", 409);
+    }
 
-    const now = new Date();
-    const nowIso = now.toISOString();
-    const leaseExpiresAt = new Date(now.getTime() + 5 * 60 * 1000).toISOString();
-
-    const { data: assigned, error: assignError } = await db
-      .from("jarvis_movie_delivery_tasks")
-      .update({
-        worker_instance_id: identity.workerId,
-        claimed_at: nowIso,
-        lease_expires_at: leaseExpiresAt,
-        started_at: nowIso,
-        updated_at: nowIso
-      })
-      .eq("task_id", taskId)
-      .eq("bot_id", bot.id)
-      .eq("status", "processing")
-      .select("task_id,recipient_jid,selected_qualities,source_url,details")
-      .maybeSingle();
-
-    if (assignError || !assigned) {
-      const { error: recoveryError } = await db
-        .from("jarvis_movie_delivery_tasks")
-        .update({
-          status: "failed",
-          error_message: "Could not assign delivery task to its worker",
-          lease_expires_at: null,
-          completed_at: new Date().toISOString(),
-          updated_at: new Date().toISOString()
-        })
-        .eq("task_id", taskId)
-        .eq("bot_id", bot.id)
-        .eq("status", "processing")
-        .is("worker_instance_id", null);
-
-      if (recoveryError) {
-        console.error("Could not recover unassigned delivery task:", recoveryError);
-      }
-      if (assignError) throw assignError;
-      fail("Could not bind delivery task to this worker", 409);
+    const task = claimed as Record<string, unknown>;
+    if (task.task_id !== taskId) {
+      fail("Atomic delivery task claim returned an invalid task", 500);
     }
 
     return {
-      task_id: assigned.task_id,
-      recipient_jid: assigned.recipient_jid,
-      selected_qualities: assigned.selected_qualities,
-      source_url: assigned.source_url,
-      details: assigned.details
+      task_id: task.task_id,
+      recipient_jid: task.recipient_jid,
+      selected_qualities: task.selected_qualities,
+      source_url: task.source_url,
+      details: task.details
     };
   }
 
