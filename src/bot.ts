@@ -22,10 +22,23 @@ import {
 
 import { settingCommand } from "./plugins/setting.js";
 import { pingCommand } from "./plugins/ping.js";
+import {
+  aliveCommand,
+  helpCommand,
+  infoCommand,
+  uptimeCommand
+} from "./plugins/system.js";
+import {
+  forward2Command,
+  forwardCommand,
+  jidCommand,
+  ownerCommand
+} from "./plugins/owner.js";
 
 import {
   cinesubzCommand,
-  handleCineSubzReply
+  handleCineSubzReply,
+  waitForCineSubzDeliveries
 } from "./plugins/cinesubz.js";
 
 const STARTUP_IMAGE_PATH = resolve(
@@ -163,6 +176,38 @@ async function dispatchCommand(
       }
       return;
 
+    case ".alive":
+      if (args.length === 0) await aliveCommand(context);
+      return;
+
+    case ".help":
+      await helpCommand(context);
+      return;
+
+    case ".info":
+      if (args.length === 0) await infoCommand(context);
+      return;
+
+    case ".uptime":
+      if (args.length === 0) await uptimeCommand(context);
+      return;
+
+    case ".jid":
+      if (args.length === 0) await jidCommand(context);
+      return;
+
+    case ".owner":
+      if (args.length === 0) await ownerCommand(context);
+      return;
+
+    case ".forward":
+      await forwardCommand(context);
+      return;
+
+    case ".forward2":
+      await forward2Command(context);
+      return;
+
     case ".cinesubz":
       await cinesubzCommand(context);
       return;
@@ -296,94 +341,98 @@ export async function startBot(
     }
   });
 
+  const activeSenders = new Set<string>();
+  const lastCommandAt = new Map<string, number>();
+  const duplicateCommands = new Map<string, number>();
+  let activeCommandCount = 0;
+
   socket.ev.on("messages.upsert", ({ messages, type }) => {
     if (type !== "notify" || stopping) return;
 
-    const task = (async (): Promise<void> => {
-      for (const message of messages) {
-        if (
-          stopping ||
-          !message.message ||
-          message.key.fromMe
-        ) {
-          continue;
-        }
+    for (const message of messages) {
+      const task = (async (): Promise<void> => {
+        if (stopping || !message.message) return;
 
         const jid = message.key.remoteJid;
+        if (!jid || jid.endsWith("@broadcast") || jid === "status@broadcast") return;
 
-        // Group chats are supported.
-        // Broadcast and status updates are ignored.
-        if (
-          !jid ||
-          jid.endsWith("@broadcast") ||
-          jid === "status@broadcast"
-        ) {
-          continue;
-        }
+        const accountJid = socket.user?.id
+          ? jidNormalizedUser(socket.user.id)
+          : undefined;
+        const isSelfChat = Boolean(
+          accountJid && jid.endsWith("@s.whatsapp.net") &&
+          jidNormalizedUser(jid) === accountJid
+        );
 
-        const sender = getSenderJid(message, jid);
+        if (message.key.fromMe && !isSelfChat) return;
+
+        const sender = message.key.fromMe && isSelfChat
+          ? accountJid!
+          : getSenderJid(message, jid);
         const body = extractMessageBody(message);
-
-        if (!body) continue;
+        if (!body) return;
 
         const startedAt = Date.now();
+        const senderKey = JSON.stringify([jid, sender]);
 
-        try {
-          // Main menu replies: 01, 02, 03, 04, 05.
-          const menuHandled = await handleMenuReply(
-            socket,
-            message,
-            jid,
-            sender
-          );
+        if (body.startsWith(".")) {
+          if (activeSenders.has(senderKey) || activeCommandCount >= 3) return;
 
-          if (menuHandled) continue;
+          const now = Date.now();
+          const lastAt = lastCommandAt.get(senderKey) ?? 0;
+          if (now - lastAt < 2000) return;
 
-          // CineSubz search/detail/quality replies.
-          const cineSubzHandled = await handleCineSubzReply(
-            socket,
-            message,
-            jid,
-            sender
-          );
+          const fingerprint = `${senderKey}:${body.trim().toLowerCase()}`;
+          const duplicateAt = duplicateCommands.get(fingerprint) ?? 0;
+          if (now - duplicateAt < 3000) return;
 
-          if (cineSubzHandled) continue;
+          lastCommandAt.set(senderKey, now);
+          duplicateCommands.set(fingerprint, now);
+          activeSenders.add(senderKey);
+          activeCommandCount++;
 
-          // Normal commands.
-          if (!body.startsWith(".")) continue;
+          for (const [key, timestamp] of duplicateCommands) {
+            if (now - timestamp > 30_000) duplicateCommands.delete(key);
+          }
+          for (const [key, timestamp] of lastCommandAt) {
+            if (now - timestamp > 60_000) lastCommandAt.delete(key);
+          }
 
-          await dispatchCommand(
-            socket,
-            message,
-            jid,
-            sender,
-            startedAt,
-            body
-          );
-        } catch (error) {
-          console.error(
-            "Message handler error:",
-            error
-          );
+          try {
+            await socket.sendMessage(jid, {
+              react: { text: "🚀", key: message.key }
+            }).catch(error => {
+              console.warn("Command receipt reaction failed:", error);
+            });
+
+            await dispatchCommand(socket, message, jid, sender, startedAt, body);
+          } finally {
+            await socket.sendMessage(jid, {
+              react: { text: "", key: message.key }
+            }).catch(error => {
+              console.warn("Command receipt reaction removal failed:", error);
+            });
+            activeSenders.delete(senderKey);
+            activeCommandCount = Math.max(0, activeCommandCount - 1);
+          }
+          return;
         }
-      }
-    })();
 
-    activeHandlers.add(task);
+        const menuHandled = await handleMenuReply(socket, message, jid, sender);
+        if (menuHandled) return;
 
-    void task.then(
-      () => {
-        activeHandlers.delete(task);
-      },
-      error => {
-        activeHandlers.delete(task);
+        await handleCineSubzReply(socket, message, jid, sender);
+      })();
 
-        console.error(
-          "Message handler failed:",
-          error
-        );
-      }
-    );
+      activeHandlers.add(task);
+      void task.then(
+        () => activeHandlers.delete(task),
+        error => {
+          activeHandlers.delete(task);
+          console.error("Message handler failed:", error);
+        }
+      );
+    }
   });
 
   return {
@@ -395,6 +444,7 @@ export async function startBot(
       stopping = true;
 
       await Promise.all([...activeHandlers]);
+      await waitForCineSubzDeliveries();
 
       if (!closed) {
         closed = true;
