@@ -1,5 +1,7 @@
+
 import makeWASocket, {
   DisconnectReason,
+  jidNormalizedUser,
   type WASocket,
   type WAMessage
 } from "@whiskeysockets/baileys";
@@ -36,23 +38,67 @@ const STARTUP_MESSAGE = `✈︎ 𝐉.𝐀.𝐑.𝐕.𝐈.𝐒. 𝐈𝐒 𝐂𝐎
 ━━━━━━━━━━━━━━━━━━━━━━
 > ©𝙿𝙾𝚆𝙴𝚁𝙴𝙳 𝙱𝚈  𝑁𝐸𝑋𝑂𝑅𝐴 𝐷𝑒𝑣. </>`;
 
-async function sendStartupNotification(socket: WASocket): Promise<void> {
-  const personalJid = socket.user?.id;
-  if (!personalJid) {
+async function sendStartupNotification(
+  socket: WASocket
+): Promise<void> {
+  const rawJid = socket.user?.id;
+
+  if (!rawJid) {
     throw new Error("WhatsApp personal JID is unavailable");
   }
 
-  const image = await readFile(STARTUP_IMAGE_PATH);
-  await socket.sendMessage(personalJid, {
-    image,
-    caption: STARTUP_MESSAGE
+  const personalJid = jidNormalizedUser(rawJid);
+
+  if (!personalJid || !personalJid.endsWith("@s.whatsapp.net")) {
+    throw new Error(
+      `Invalid personal WhatsApp JID: ${personalJid || "empty"}`
+    );
+  }
+
+  console.log("Startup notification target:", personalJid);
+
+  try {
+    const image = await readFile(STARTUP_IMAGE_PATH);
+
+    const sent = await socket.sendMessage(personalJid, {
+      image,
+      caption: STARTUP_MESSAGE
+    });
+
+    if (!sent?.key?.id) {
+      throw new Error("WhatsApp did not return an image message ID");
+    }
+
+    console.log(
+      "Startup image notification accepted:",
+      sent.key.id
+    );
+
+    return;
+  } catch (imageError) {
+    console.error(
+      "Startup image notification failed; trying text fallback:",
+      imageError
+    );
+  }
+
+  const sent = await socket.sendMessage(personalJid, {
+    text: STARTUP_MESSAGE
   });
 
-  console.log("Startup notification sent");
+  if (!sent?.key?.id) {
+    throw new Error("WhatsApp did not return a text message ID");
+  }
+
+  console.log(
+    "Startup text notification accepted:",
+    sent.key.id
+  );
 }
 
 function extractMessageBody(message: WAMessage): string {
   const content = message.message;
+
   if (!content) return "";
 
   return (
@@ -65,7 +111,10 @@ function extractMessageBody(message: WAMessage): string {
   ).trim();
 }
 
-function getSenderJid(message: WAMessage, chatJid: string): string {
+function getSenderJid(
+  message: WAMessage,
+  chatJid: string
+): string {
   return message.key.participant ?? chatJid;
 }
 
@@ -92,16 +141,22 @@ async function dispatchCommand(
 
   switch (commandName) {
     case ".menu":
-      if (args.length === 0) await menuCommand(context);
+      if (args.length === 0) {
+        await menuCommand(context);
+      }
       return;
 
     case ".setting":
     case ".settings":
-      if (args.length === 0) await settingCommand(context);
+      if (args.length === 0) {
+        await settingCommand(context);
+      }
       return;
 
     case ".ping":
-      if (args.length === 0) await pingCommand(context);
+      if (args.length === 0) {
+        await pingCommand(context);
+      }
       return;
 
     case ".cinesubz":
@@ -126,7 +181,9 @@ export async function startBot(
     flushAuthWrites
   } = await createAuthState();
 
-  await workerApi("session_status", { status: "connecting" });
+  await workerApi("session_status", {
+    status: "connecting"
+  });
 
   const socket = makeWASocket({
     auth: state,
@@ -141,7 +198,8 @@ export async function startBot(
   let stopping = false;
   let saveFailed = false;
   let startupNotificationAttempted = false;
-  let saveQueue = Promise.resolve();
+
+  let saveQueue: Promise<void> = Promise.resolve();
 
   const activeHandlers = new Set<Promise<void>>();
 
@@ -152,12 +210,18 @@ export async function startBot(
       .then(() => saveCreds())
       .catch(async error => {
         saveFailed = true;
-        console.error("WhatsApp credentials save failed:", error);
+
+        console.error(
+          "WhatsApp credentials save failed:",
+          error
+        );
 
         try {
-          await workerApi("session_status", { status: "error" });
+          await workerApi("session_status", {
+            status: "error"
+          });
         } catch {
-          // Shutdown handles the final persistence state.
+          // Shutdown handles final persistence state.
         }
 
         onDisconnect(false);
@@ -168,18 +232,30 @@ export async function startBot(
     if (update.connection === "open") {
       console.log("JARVIS WhatsApp connected");
 
+      const accountJid = socket.user?.id
+        ? jidNormalizedUser(socket.user.id)
+        : null;
+
       void workerApi("session_status", {
         status: "connected",
-        account_jid: socket.user?.id ?? null
+        account_jid: accountJid
       }).catch(error => {
-        console.error("Could not update connected status:", error);
+        console.error(
+          "Could not update connected status:",
+          error
+        );
+
         onDisconnect(false);
       });
 
-      if (!startupNotificationAttempted) {
+      if (!startupNotificationAttempted && !stopping) {
         startupNotificationAttempted = true;
+
         void sendStartupNotification(socket).catch(error => {
-          console.error("Startup notification failed:", error);
+          console.error(
+            "Startup notification failed completely:",
+            error
+          );
         });
       }
     }
@@ -189,20 +265,29 @@ export async function startBot(
 
       const code = (
         update.lastDisconnect?.error as {
-          output?: { statusCode?: number };
+          output?: {
+            statusCode?: number;
+          };
         } | undefined
       )?.output?.statusCode;
 
       const loggedOut = code === DisconnectReason.loggedOut;
 
       void workerApi("session_status", {
-        status: loggedOut ? "logged_out" : "disconnected"
+        status: loggedOut
+          ? "logged_out"
+          : "disconnected"
       })
         .catch(error => {
-          console.error("Could not update disconnected status:", error);
+          console.error(
+            "Could not update disconnected status:",
+            error
+          );
         })
         .finally(() => {
-          if (!stopping) onDisconnect(loggedOut);
+          if (!stopping) {
+            onDisconnect(loggedOut);
+          }
         });
     }
   });
@@ -212,24 +297,34 @@ export async function startBot(
 
     const task = (async (): Promise<void> => {
       for (const message of messages) {
-        if (stopping || !message.message || message.key.fromMe) continue;
+        if (
+          stopping ||
+          !message.message ||
+          message.key.fromMe
+        ) {
+          continue;
+        }
 
         const jid = message.key.remoteJid;
 
-        // Group chats are supported; broadcasts and status updates are ignored.
-        if (!jid || jid.endsWith("@broadcast") || jid === "status@broadcast") {
+        // Group chats are supported.
+        // Broadcast and status updates are ignored.
+        if (
+          !jid ||
+          jid.endsWith("@broadcast") ||
+          jid === "status@broadcast"
+        ) {
           continue;
         }
 
         const sender = getSenderJid(message, jid);
         const body = extractMessageBody(message);
+
         if (!body) continue;
 
         const startedAt = Date.now();
 
         try {
-          // A numeric selection is accepted only when it quotes the
-          // correct CineSubz message for this sender in this chat.
           const handled = await handleCineSubzReply(
             socket,
             message,
@@ -238,6 +333,7 @@ export async function startBot(
           );
 
           if (handled) continue;
+
           if (!body.startsWith(".")) continue;
 
           await dispatchCommand(
@@ -249,7 +345,10 @@ export async function startBot(
             body
           );
         } catch (error) {
-          console.error("Message handler error:", error);
+          console.error(
+            "Message handler error:",
+            error
+          );
         }
       }
     })();
@@ -257,10 +356,16 @@ export async function startBot(
     activeHandlers.add(task);
 
     void task.then(
-      () => activeHandlers.delete(task),
+      () => {
+        activeHandlers.delete(task);
+      },
       error => {
         activeHandlers.delete(task);
-        console.error("Message handler failed:", error);
+
+        console.error(
+          "Message handler failed:",
+          error
+        );
       }
     );
   });
@@ -270,6 +375,7 @@ export async function startBot(
 
     stop: async (): Promise<void> => {
       if (stopping) return;
+
       stopping = true;
 
       await Promise.all([...activeHandlers]);
@@ -282,13 +388,17 @@ export async function startBot(
       await saveQueue;
 
       if (saveFailed) {
-        throw new Error("Credential persistence failed before shutdown");
+        throw new Error(
+          "Credential persistence failed before shutdown"
+        );
       }
 
       await saveCreds();
       await flushAuthWrites();
 
-      console.log("WhatsApp auth state saved successfully");
+      console.log(
+        "WhatsApp auth state saved successfully"
+      );
     }
   };
 }
