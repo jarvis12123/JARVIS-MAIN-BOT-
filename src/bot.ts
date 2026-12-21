@@ -14,9 +14,15 @@ import { createAuthState } from "./auth-store.js";
 import { workerApi } from "./worker-api.js";
 
 import type { CommandContext } from "./plugins/types.js";
-import { menuCommand } from "./plugins/menu.js";
+
+import {
+  menuCommand,
+  handleMenuReply
+} from "./plugins/menu.js";
+
 import { settingCommand } from "./plugins/setting.js";
 import { pingCommand } from "./plugins/ping.js";
+
 import {
   cinesubzCommand,
   handleCineSubzReply
@@ -49,10 +55,8 @@ async function sendStartupNotification(
 
   const personalJid = jidNormalizedUser(rawJid);
 
-  if (!personalJid || !personalJid.endsWith("@s.whatsapp.net")) {
-    throw new Error(
-      `Invalid personal WhatsApp JID: ${personalJid || "empty"}`
-    );
+  if (!personalJid) {
+    throw new Error("Could not normalize WhatsApp personal JID");
   }
 
   console.log("Startup notification target:", personalJid);
@@ -221,7 +225,7 @@ export async function startBot(
             status: "error"
           });
         } catch {
-          // Shutdown handles final persistence state.
+          // Shutdown handles the final persistence state.
         }
 
         onDisconnect(false);
@@ -325,15 +329,27 @@ export async function startBot(
         const startedAt = Date.now();
 
         try {
-          const handled = await handleCineSubzReply(
+          // Main menu replies: 01, 02, 03, 04, 05.
+          const menuHandled = await handleMenuReply(
             socket,
             message,
             jid,
             sender
           );
 
-          if (handled) continue;
+          if (menuHandled) continue;
 
+          // CineSubz search/detail/quality replies.
+          const cineSubzHandled = await handleCineSubzReply(
+            socket,
+            message,
+            jid,
+            sender
+          );
+
+          if (cineSubzHandled) continue;
+
+          // Normal commands.
           if (!body.startsWith(".")) continue;
 
           await dispatchCommand(
