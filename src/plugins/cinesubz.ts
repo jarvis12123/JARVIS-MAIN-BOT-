@@ -103,6 +103,11 @@ type ProbeResult = {
 };
 
 const pending = new Map<string, PendingState>();
+const activeDeliveryTasks = new Set<Promise<void>>();
+
+export async function waitForCineSubzDeliveries(): Promise<void> {
+  await Promise.all([...activeDeliveryTasks]);
+}
 
 function stateKey(chat: string, sender: string): string {
   return JSON.stringify([chat, sender]);
@@ -1109,110 +1114,121 @@ export async function handleCineSubzReply(
     state.stage = "delivering";
     pending.set(key, state);
 
-    let taskId: string | undefined;
+    const deliveryTask = (async (): Promise<void> => {
+      let taskId: string | undefined;
 
-    try {
-      const created = await createMovieDeliveryTask({
-        movie_url: movie.url,
-        quality_url: quality.link,
-        recipient_jid: jid,
-        quality: quality.info
-      });
+      try {
+        const created = await createMovieDeliveryTask({
+          movie_url: movie.url,
+          quality_url: quality.link,
+          recipient_jid: jid,
+          quality: quality.info
+        });
 
-      taskId = created.task_id;
+        taskId = created.task_id;
 
-      const claimed = await claimMovieDeliveryTask(taskId);
+        const claimed = await claimMovieDeliveryTask(taskId);
 
-      if (
-        claimed.recipient_jid !== jid ||
-        claimed.source_url !== quality.link
-      ) {
-        throw new Error("Delivery task verification failed");
-      }
+        if (
+          claimed.recipient_jid !== jid ||
+          claimed.source_url !== quality.link
+        ) {
+          throw new Error("Delivery task verification failed");
+        }
 
-      await updateMovieDeliveryTask(taskId, "sending");
+        await updateMovieDeliveryTask(taskId, "sending");
 
-      let prepared = state.prepared;
+        let prepared = state.prepared;
 
-      if (
-        prepared &&
-        prepared.qualityUrl !== quality.link
-      ) {
-        await cleanupPrepared(prepared);
-        state.prepared = undefined;
-        prepared = undefined;
-      }
+        if (
+          prepared &&
+          prepared.qualityUrl !== quality.link
+        ) {
+          await cleanupPrepared(prepared);
+          state.prepared = undefined;
+          prepared = undefined;
+        }
 
-      if (!prepared) {
-        const resolved = await cinesubzDownload(quality.link);
-        const asset = getDirectDownloadAsset(resolved);
+        if (!prepared) {
+          const resolved = await cinesubzDownload(quality.link);
+          const asset = getDirectDownloadAsset(resolved);
 
-        prepared = await prepareDelivery(
-          asset,
-          quality.link
+          prepared = await prepareDelivery(
+            asset,
+            quality.link
+          );
+
+          state.prepared = prepared;
+          pending.set(key, state);
+        }
+
+        await sendPreparedParts(
+          socket,
+          jid,
+          message,
+          movie,
+          quality.info,
+          prepared
         );
 
-        state.prepared = prepared;
-        pending.set(key, state);
-      }
+        await updateMovieDeliveryTask(taskId, "sent");
 
-      await sendPreparedParts(
-        socket,
-        jid,
-        message,
-        movie,
-        quality.info,
-        prepared
-      );
+        await cleanupPrepared(prepared);
 
-      await updateMovieDeliveryTask(taskId, "sent");
+        pending.delete(key);
 
-      await cleanupPrepared(prepared);
+        await socket.sendMessage(
+          jid,
+          {
+            text: "✅ *Movie Review delivery completed.*"
+          },
+          { quoted: message }
+        );
+      } catch (error) {
+        console.error("CineSubz review delivery failed:", error);
 
-      pending.delete(key);
-
-      await socket.sendMessage(
-        jid,
-        {
-          text: "✅ *Movie Review delivery completed.*"
-        },
-        { quoted: message }
-      );
-    } catch (error) {
-      console.error("CineSubz review delivery failed:", error);
-
-      if (taskId) {
-        try {
-          await updateMovieDeliveryTask(
-            taskId,
-            "failed",
-            error instanceof Error
-              ? error.message.slice(0, 500)
-              : "Delivery failed"
-          );
-        } catch (updateError) {
-          console.error(
-            "Could not update failed delivery task:",
-            updateError
-          );
+        if (taskId) {
+          try {
+            await updateMovieDeliveryTask(
+              taskId,
+              "failed",
+              error instanceof Error
+                ? error.message.slice(0, 500)
+                : "Delivery failed"
+            );
+          } catch (updateError) {
+            console.error(
+              "Could not update failed delivery task:",
+              updateError
+            );
+          }
         }
+
+        state.stage = "qualities";
+        state.expiresAt = Date.now() + STATE_TTL;
+
+        pending.set(key, state);
+
+        await socket.sendMessage(
+          jid,
+          {
+            text: state.prepared
+              ? "❌ Delivery was not completed. The downloaded review files are being kept temporarily. Reply with the quality number to retry."
+              : "❌ Review file preparation or delivery failed. Please try selecting the quality again later."
+          },
+          { quoted: message }
+        );
       }
+    })();
 
-      state.stage = "qualities";
-      state.expiresAt = Date.now() + STATE_TTL;
-
-      pending.set(key, state);
-
-      await socket.sendMessage(
-        jid,
-        {
-          text: state.prepared
-            ? "❌ Delivery was not completed. The downloaded review files are being kept temporarily. Reply with the quality number to retry."
-            : "❌ Review file preparation or delivery failed. Please try selecting the quality again later."
-        },
-        { quoted: message }
-      );
-    }
+    activeDeliveryTasks.add(deliveryTask);
+    void deliveryTask.then(
+      () => activeDeliveryTasks.delete(deliveryTask),
+      error => {
+        activeDeliveryTasks.delete(deliveryTask);
+        console.error("Background CineSubz delivery task failed:", error);
+      }
+    );
 
     return true;
   }
