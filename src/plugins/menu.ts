@@ -96,7 +96,10 @@ const SUBMENUS: Record<string, string> = {
 > ©𝙿𝙾𝚆𝙴𝚁𝙴𝙳 𝙱𝚈  𝑁𝐸𝑋𝑂𝑅𝐴 𝐷𝑒𝑣. </>`
 };
 
-function getMenuStateKey(jid: string, sender: string): string {
+function getMenuStateKey(
+  jid: string,
+  sender: string
+): string {
   return `${jid}:${sender}`;
 }
 
@@ -113,7 +116,9 @@ function cleanExpiredMenuStates(): void {
 function extractReplyText(message: WAMessage): string {
   const content = message.message;
 
-  if (!content) return "";
+  if (!content) {
+    return "";
+  }
 
   return (
     content.conversation ??
@@ -125,6 +130,27 @@ function extractReplyText(message: WAMessage): string {
   ).trim();
 }
 
+async function sendMenuImage(
+  socket: WASocket,
+  jid: string,
+  caption: string
+): Promise<string> {
+  const image = await readFile(BANNER_PATH);
+
+  const sent = await socket.sendMessage(jid, {
+    image,
+    caption
+  });
+
+  const messageId = sent?.key?.id;
+
+  if (!messageId) {
+    throw new Error("Menu image message ID is unavailable");
+  }
+
+  return messageId;
+}
+
 export const menuCommand: CommandHandler = async ({
   socket,
   jid,
@@ -132,23 +158,19 @@ export const menuCommand: CommandHandler = async ({
 }) => {
   cleanExpiredMenuStates();
 
-  const image = await readFile(BANNER_PATH);
+  const messageId = await sendMenuImage(
+    socket,
+    jid,
+    MENU_TEXT
+  );
 
-  const sent = await socket.sendMessage(jid, {
-    image,
-    caption: MENU_TEXT
-  });
-
-  const messageId = sent?.key?.id;
-
-  if (!messageId) {
-    throw new Error("Main menu message ID is unavailable");
-  }
-
-  menuStates.set(getMenuStateKey(jid, sender), {
-    messageId,
-    createdAt: Date.now()
-  });
+  menuStates.set(
+    getMenuStateKey(jid, sender),
+    {
+      messageId,
+      createdAt: Date.now()
+    }
+  );
 
   console.log("Main menu registered:", messageId);
 };
@@ -166,7 +188,8 @@ export async function handleMenuReply(
   cleanExpiredMenuStates();
 
   const quotedMessageId =
-    message.message.extendedTextMessage?.contextInfo?.stanzaId;
+    message.message.extendedTextMessage
+      ?.contextInfo?.stanzaId;
 
   if (!quotedMessageId) {
     return false;
@@ -192,11 +215,16 @@ export async function handleMenuReply(
     return false;
   }
 
-  await socket.sendMessage(jid, {
-    text: submenu
-  });
+  // Send the same banner with the selected submenu.
+  const submenuMessageId = await sendMenuImage(
+    socket,
+    jid,
+    submenu
+  );
 
-  console.log(`Menu ${selectedNumber} opened for ${sender}`);
+  console.log(
+    `Menu ${selectedNumber} sent: ${submenuMessageId} for ${sender}`
+  );
 
   return true;
 }
