@@ -120,14 +120,17 @@ export const ownerCommand: CommandHandler = async ({ socket, message, jid }) => 
 
   const normalized = jidNormalizedUser(ownerJid);
   const number = normalized.split("@")[0] ?? normalized;
-  const displayName = socket.user?.name || "J.A.R.V.I.S. Bot Owner";
+  const displayName = (socket.user?.name || "J.A.R.V.I.S. Bot Owner")
+    .replace(/[\r\n]/g, " ")
+    .slice(0, 80);
+
   const vcard = [
     "BEGIN:VCARD",
     "VERSION:3.0",
-    `FN:${displayName.replace(/[\\r\\n]/g, " ")}`,
+    `FN:${displayName}`,
     `TEL;type=CELL;type=VOICE;waid=${number}:+${number}`,
     "END:VCARD"
-  ].join("\\n");
+  ].join("\n");
 
   const sent = await socket.sendMessage(jid, {
     contacts: {
