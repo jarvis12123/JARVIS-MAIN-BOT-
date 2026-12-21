@@ -119,6 +119,14 @@ function cleanExpiredStates(): void {
   for (const [key, state] of pending.entries()) {
     if (state.expiresAt <= now) {
       pending.delete(key);
+
+      // Do not remove files belonging to an active delivery.
+      // The delivery task owns its prepared files until completion.
+      if (state.stage !== "delivering" && state.prepared) {
+        void cleanupPrepared(state.prepared).catch(error => {
+          console.error("Expired CineSubz file cleanup failed:", error);
+        });
+      }
     }
   }
 }
@@ -180,9 +188,6 @@ function formatMovieResults(movies: Movie[]): string {
   ].join("\n");
 }
 
-/**
- * J.A.R.V.I.S. Movie Details message format.
- */
 function formatMovieInfo(movie: Movie, info: MovieInfo): string {
   const qualities = (info.downloadLinks ?? []).slice(0, MAX_QUALITIES);
 
@@ -562,6 +567,14 @@ function runProcess(
 
     let stdout = "";
     let stderr = "";
+    let settled = false;
+
+    const fail = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      child.kill();
+      reject(error);
+    };
 
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
@@ -570,8 +583,7 @@ function runProcess(
       stdout += String(chunk);
 
       if (stdout.length > 2 * 1024 * 1024) {
-        child.kill();
-        reject(new Error(`${command} output exceeded its limit`));
+        fail(new Error(`${command} output exceeded its limit`));
       }
     });
 
@@ -583,9 +595,16 @@ function runProcess(
       }
     });
 
-    child.once("error", reject);
+    child.once("error", error => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    });
 
     child.once("close", code => {
+      if (settled) return;
+      settled = true;
+
       if (code === 0) {
         resolve({ stdout, stderr });
       } else {
@@ -830,13 +849,21 @@ function formatBytes(bytes: number): string {
   return `${(bytes / GIB).toFixed(2)} GB`;
 }
 
+/**
+ * Send all prepared parts.
+ *
+ * onSendAttempt is called BEFORE each WhatsApp send request.
+ * This intentionally treats a failed request as uncertain,
+ * because the remote side may have accepted the message.
+ */
 async function sendPreparedParts(
   socket: WASocket,
   jid: string,
   message: WAMessage,
   movie: Movie,
   qualityInfo: string,
-  prepared: PreparedDelivery
+  prepared: PreparedDelivery,
+  onSendAttempt: () => void
 ): Promise<void> {
   for (
     let index = prepared.sentParts;
@@ -865,6 +892,8 @@ async function sendPreparedParts(
       "",
       "> ©𝙿𝙾𝚆𝙴𝚁𝙴𝙳 𝙱𝚈  𝑁𝐸𝑋𝑂𝑅𝐴 𝐷𝑒𝑣. </>"
     ].join("\n");
+
+    onSendAttempt();
 
     const sent = await socket.sendMessage(
       jid,
@@ -1116,6 +1145,8 @@ export async function handleCineSubzReply(
 
     const deliveryTask = (async (): Promise<void> => {
       let taskId: string | undefined;
+      let whatsappSendAttempted = false;
+      let taskMarkedSent = false;
 
       try {
         const created = await createMovieDeliveryTask({
@@ -1168,25 +1199,87 @@ export async function handleCineSubzReply(
           message,
           movie,
           quality.info,
-          prepared
+          prepared,
+          () => {
+            whatsappSendAttempted = true;
+          }
         );
 
         await updateMovieDeliveryTask(taskId, "sent");
 
-        await cleanupPrepared(prepared);
+        // From this point onward the delivery is completed.
+        taskMarkedSent = true;
 
         pending.delete(key);
+        state.prepared = undefined;
 
-        await socket.sendMessage(
-          jid,
-          {
-            text: "✅ *Movie Review delivery completed.*"
-          },
-          { quoted: message }
-        );
+        try {
+          await cleanupPrepared(prepared);
+        } catch (cleanupError) {
+          console.error(
+            "CineSubz cleanup failed after successful delivery:",
+            cleanupError
+          );
+        }
+
+        try {
+          await socket.sendMessage(
+            jid,
+            {
+              text: "✅ *Movie Review delivery completed.*"
+            },
+            { quoted: message }
+          );
+        } catch (notificationError) {
+          console.error(
+            "CineSubz completion notification failed:",
+            notificationError
+          );
+        }
       } catch (error) {
         console.error("CineSubz review delivery failed:", error);
 
+        // Never change a successfully completed task to failed.
+        if (taskMarkedSent) {
+          console.error(
+            "Delivery already marked sent; no retry will be attempted."
+          );
+
+          return;
+        }
+
+        // A WhatsApp send was attempted.
+        // Its final outcome cannot safely be assumed to be a failure.
+        if (whatsappSendAttempted) {
+          state.stage = "delivering";
+          state.expiresAt = Date.now() + STATE_TTL;
+
+          pending.set(key, state);
+
+          try {
+            await socket.sendMessage(
+              jid,
+              {
+                text:
+                  "⚠️ *Delivery status is uncertain.*\n\n" +
+                  "A WhatsApp file send was attempted, but its final status could not be confirmed. " +
+                  "Automatic retry has been stopped to prevent duplicate files. " +
+                  "Please check the chat before requesting another delivery."
+              },
+              { quoted: message }
+            );
+          } catch (notificationError) {
+            console.error(
+              "Could not send uncertain delivery notification:",
+              notificationError
+            );
+          }
+
+          return;
+        }
+
+        // No WhatsApp file send was attempted.
+        // This failure can safely return to the quality selection.
         if (taskId) {
           try {
             await updateMovieDeliveryTask(
@@ -1194,7 +1287,7 @@ export async function handleCineSubzReply(
               "failed",
               error instanceof Error
                 ? error.message.slice(0, 500)
-                : "Delivery failed"
+                : "Delivery preparation failed"
             );
           } catch (updateError) {
             console.error(
@@ -1209,24 +1302,36 @@ export async function handleCineSubzReply(
 
         pending.set(key, state);
 
-        await socket.sendMessage(
-          jid,
-          {
-            text: state.prepared
-              ? "❌ Delivery was not completed. The downloaded review files are being kept temporarily. Reply with the quality number to retry."
-              : "❌ Review file preparation or delivery failed. Please try selecting the quality again later."
-          },
-          { quoted: message }
-        );
+        try {
+          await socket.sendMessage(
+            jid,
+            {
+              text: state.prepared
+                ? "❌ Delivery preparation failed. The downloaded review files are retained temporarily. You can select the quality again to retry."
+                : "❌ Review file preparation failed. Please select the quality again later."
+            },
+            { quoted: message }
+          );
+        } catch (notificationError) {
+          console.error(
+            "Could not send delivery failure notification:",
+            notificationError
+          );
+        }
       }
     })();
 
     activeDeliveryTasks.add(deliveryTask);
+
     void deliveryTask.then(
       () => activeDeliveryTasks.delete(deliveryTask),
       error => {
         activeDeliveryTasks.delete(deliveryTask);
-        console.error("Background CineSubz delivery task failed:", error);
+
+        console.error(
+          "Background CineSubz delivery task failed:",
+          error
+        );
       }
     );
 
