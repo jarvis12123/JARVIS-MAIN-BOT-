@@ -231,12 +231,33 @@ async function verifyGitHubIdentity(
 
 // ============================================================
 // VERIFIED REPOSITORY -> BOT INSTANCE
+// Includes active repository alias verification.
 // ============================================================
 
 async function verifyRepository(
   db: ReturnType<typeof createClient>,
   identity: GitHubIdentity
 ) {
+  const { data: repositoryAlias, error: aliasError } = await db
+    .from("jarvis_bot_github_repository_ids")
+    .select(
+      "repository_record_id, github_repository_id, github_owner_id, full_name, is_active"
+    )
+    .eq("github_repository_id", identity.repositoryId)
+    .eq("github_owner_id", identity.ownerId)
+    .eq("full_name", identity.repository)
+    .eq("is_active", true)
+    .maybeSingle();
+
+  if (aliasError) throw aliasError;
+
+  if (!repositoryAlias) {
+    throw new ApiError(
+      "Repository is not verified for this Bot",
+      403
+    );
+  }
+
   const { data: repo, error } = await db
     .from("jarvis_bot_github_repositories")
     .select(`
@@ -252,7 +273,7 @@ async function verifyRepository(
       workflow_path,
       verification_status
     `)
-    .eq("github_repository_id", identity.repositoryId)
+    .eq("id", repositoryAlias.repository_record_id)
     .eq("github_owner_id", identity.ownerId)
     .eq("full_name", identity.repository)
     .eq("verification_status", "verified")
@@ -261,14 +282,20 @@ async function verifyRepository(
   if (error) throw error;
 
   if (!repo) {
-    throw new ApiError("Repository is not verified for this Bot", 403);
+    throw new ApiError(
+      "Repository is not verified for this Bot",
+      403
+    );
   }
 
   if (
     repo.owner.toLowerCase() !== identity.repositoryOwner.toLowerCase() ||
     repo.repository_name !== identity.repository.split("/")[1]
   ) {
-    throw new ApiError("GitHub repository ownership mismatch", 403);
+    throw new ApiError(
+      "GitHub repository ownership mismatch",
+      403
+    );
   }
 
   const expectedRef = `refs/heads/${repo.default_branch}`;
@@ -424,10 +451,17 @@ async function getBotSession(
 
 // ============================================================
 // AES-256-GCM ENCRYPTION
-// Compatible with Railway Worker Base64 fields
+// Compatible with Railway Worker Base64 fields.
+// Encryption key is cached per Edge Function isolate.
 // ============================================================
 
+let encryptionKeyPromise: Promise<CryptoKey> | null = null;
+
 async function getEncryptionKey(): Promise<CryptoKey> {
+  if (encryptionKeyPromise) {
+    return await encryptionKeyPromise;
+  }
+
   const hex = Deno.env.get("JARVIS_SESSION_ENCRYPTION_KEY") ?? "";
 
   if (!/^[a-fA-F0-9]{64}$/.test(hex)) {
@@ -438,13 +472,25 @@ async function getEncryptionKey(): Promise<CryptoKey> {
     hex.match(/.{2}/g)!.map(part => parseInt(part, 16))
   );
 
-  return crypto.subtle.importKey(
+  const pendingKey = crypto.subtle.importKey(
     "raw",
     bytes,
     { name: "AES-GCM" },
     false,
     ["encrypt", "decrypt"]
   );
+
+  encryptionKeyPromise = pendingKey;
+
+  try {
+    return await pendingKey;
+  } catch (error) {
+    if (encryptionKeyPromise === pendingKey) {
+      encryptionKeyPromise = null;
+    }
+
+    throw error;
+  }
 }
 
 function decodeBase64(value: string): Uint8Array {
@@ -523,6 +569,7 @@ async function decryptRecord(row: {
 
 // ============================================================
 // AUTH SNAPSHOT - BOT-SPECIFIC
+// Parallel decryption per database page.
 // ============================================================
 
 async function getAuthSnapshot(
@@ -555,18 +602,20 @@ async function getAuthSnapshot(
 
     const page = data ?? [];
 
-    for (const row of page) {
-      rows.push({
+    if (rows.length + page.length > MAX_AUTH_RECORDS) {
+      throw new ApiError("Auth State record limit exceeded", 413);
+    }
+
+    const decryptedPage = await Promise.all(
+      page.map(async row => ({
         record_type: row.record_type,
         key_type: row.key_type,
         key_id: row.key_id,
         value: await decryptRecord(row)
-      });
+      }))
+    );
 
-      if (rows.length > MAX_AUTH_RECORDS) {
-        throw new ApiError("Auth State record limit exceeded", 413);
-      }
-    }
+    rows.push(...decryptedPage);
 
     if (page.length < PAGE_SIZE) break;
 
@@ -599,6 +648,7 @@ async function getAuthSnapshot(
 
 // ============================================================
 // AUTH WRITE - BOT-SPECIFIC
+// Parallel encryption and grouped key deletions.
 // ============================================================
 
 async function writeAuthRecords(
@@ -612,7 +662,7 @@ async function writeAuthRecords(
 
   const session = await getBotSession(db, botId);
 
-  const upserts: Array<Record<string, unknown>> = [];
+  const validatedRecords: AuthWriteRecord[] = [];
   const deletions: AuthWriteRecord[] = [];
 
   for (const raw of records) {
@@ -661,45 +711,71 @@ async function writeAuthRecords(
       throw new ApiError("Invalid Auth State value", 413);
     }
 
-    const encrypted = await encryptRecord(record.value);
-
-    upserts.push({
-      bot_id: botId,
-      session_id: session.session_id,
-      record_type: record.record_type,
-      key_type: record.key_type,
-      key_id: record.key_id,
-      ciphertext: encrypted.ciphertext,
-      iv: encrypted.iv,
-      auth_tag: encrypted.auth_tag,
-      updated_at: new Date().toISOString()
-    });
+    validatedRecords.push(record);
   }
 
-  if (upserts.length > 0) {
+  const savedAt = new Date().toISOString();
+
+  const encryptedRecords = await Promise.all(
+    validatedRecords.map(async record => {
+      const encrypted = await encryptRecord(record.value!);
+
+      return {
+        bot_id: botId,
+        session_id: session.session_id,
+        record_type: record.record_type,
+        key_type: record.key_type,
+        key_id: record.key_id,
+        ciphertext: encrypted.ciphertext,
+        iv: encrypted.iv,
+        auth_tag: encrypted.auth_tag,
+        updated_at: savedAt
+      };
+    })
+  );
+
+  if (encryptedRecords.length > 0) {
     const { error } = await db
       .from("jarvis_bot_auth_state")
-      .upsert(upserts, {
+      .upsert(encryptedRecords, {
         onConflict: "bot_id,session_id,record_type,key_type,key_id"
       });
 
     if (error) throw error;
   }
 
+  // Preserve the original upsert-then-delete ordering.
+  // This also preserves behavior when one batch contains
+  // both an upsert and deletion for the same key.
+  const deletionsByType = new Map<string, Set<string>>();
+
   for (const record of deletions) {
+    let keyIds = deletionsByType.get(record.key_type);
+
+    if (!keyIds) {
+      keyIds = new Set<string>();
+      deletionsByType.set(record.key_type, keyIds);
+    }
+
+    keyIds.add(record.key_id);
+  }
+
+  for (const [keyType, keyIds] of deletionsByType) {
+    const ids = [...keyIds];
+
+    if (ids.length === 0) continue;
+
     const { error } = await db
       .from("jarvis_bot_auth_state")
       .delete()
       .eq("bot_id", botId)
       .eq("session_id", session.session_id)
       .eq("record_type", "key")
-      .eq("key_type", record.key_type)
-      .eq("key_id", record.key_id);
+      .eq("key_type", keyType)
+      .in("key_id", ids);
 
     if (error) throw error;
   }
-
-  const savedAt = new Date().toISOString();
 
   const { error: updateError } = await db
     .from("jarvis_bot_session_state")
@@ -713,7 +789,7 @@ async function writeAuthRecords(
   if (updateError) throw updateError;
 
   return {
-    saved: upserts.length,
+    saved: encryptedRecords.length,
     deleted: deletions.length
   };
 }
