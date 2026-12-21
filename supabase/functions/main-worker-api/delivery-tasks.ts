@@ -1,3 +1,4 @@
+
 import type { SupabaseClient } from "npm:@supabase/supabase-js@2.57.4";
 
 export type WorkerDb = SupabaseClient<any, "public">;
@@ -20,14 +21,28 @@ function fail(message: string, status = 400): never {
   throw Object.assign(new Error(message), { status });
 }
 
-function requiredText(value: unknown, name: string, maxLength: number): string {
-  if (typeof value !== "string") fail(`Invalid ${name}`);
+function requiredText(
+  value: unknown,
+  name: string,
+  maxLength: number
+): string {
+  if (typeof value !== "string") {
+    fail(`Invalid ${name}`);
+  }
+
   const text = value.trim();
-  if (!text || text.length > maxLength) fail(`Invalid ${name}`);
+
+  if (!text || text.length > maxLength) {
+    fail(`Invalid ${name}`);
+  }
+
   return text;
 }
 
-function validateCineSubzUrl(value: unknown, label: string): string {
+function validateCineSubzUrl(
+  value: unknown,
+  label: string
+): string {
   const raw = requiredText(value, label, 2048);
   let url: URL;
 
@@ -38,6 +53,7 @@ function validateCineSubzUrl(value: unknown, label: string): string {
   }
 
   const host = url.hostname.toLowerCase();
+
   if (
     url.protocol !== "https:" ||
     !(host === "cinesubz.net" || host.endsWith(".cinesubz.net")) ||
@@ -62,8 +78,9 @@ function isAllowedRecipient(value: string): boolean {
 async function sha256Hex(value: string): Promise<string> {
   const bytes = new TextEncoder().encode(value);
   const digest = await crypto.subtle.digest("SHA-256", bytes);
+
   return Array.from(new Uint8Array(digest))
-    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .map(byte => byte.toString(16).padStart(2, "0"))
     .join("");
 }
 
@@ -74,17 +91,36 @@ export async function handleMovieDeliveryAction(
   action: DeliveryAction,
   body: Record<string, unknown>
 ): Promise<unknown> {
+
   if (action === "create_movie_delivery_task") {
-    const movieUrl = validateCineSubzUrl(body.movie_url, "movie URL");
-    const qualityUrl = validateCineSubzUrl(body.quality_url, "quality URL");
-    const recipientJid = requiredText(body.recipient_jid, "recipient JID", 150);
-    const quality = requiredText(body.quality, "quality", 200);
+    const movieUrl = validateCineSubzUrl(
+      body.movie_url,
+      "movie URL"
+    );
+
+    const qualityUrl = validateCineSubzUrl(
+      body.quality_url,
+      "quality URL"
+    );
+
+    const recipientJid = requiredText(
+      body.recipient_jid,
+      "recipient JID",
+      150
+    );
+
+    const quality = requiredText(
+      body.quality,
+      "quality",
+      200
+    );
 
     if (!isAllowedRecipient(recipientJid)) {
       fail("Unsupported WhatsApp recipient JID");
     }
 
     const movieReference = await sha256Hex(movieUrl);
+
     const { data, error } = await db
       .from("jarvis_movie_delivery_tasks")
       .insert({
@@ -105,7 +141,10 @@ export async function handleMovieDeliveryAction(
       .single();
 
     if (error) throw error;
-    if (!data?.task_id) fail("Delivery task was not created", 500);
+
+    if (!data?.task_id) {
+      fail("Delivery task was not created", 500);
+    }
 
     return {
       task_id: data.task_id,
@@ -113,14 +152,18 @@ export async function handleMovieDeliveryAction(
     };
   }
 
-  const taskId = requiredText(body.task_id, "task ID", 64);
-  if (!isUuid(taskId)) fail("Invalid delivery task ID");
+  const taskId = requiredText(
+    body.task_id,
+    "task ID",
+    64
+  );
 
+  if (!isUuid(taskId)) {
+    fail("Invalid delivery task ID");
+  }
+
+  // Atomic task claim and worker assignment.
   if (action === "claim_movie_delivery_task") {
-    // One database statement performs the status transition and worker
-    // assignment together. Expired "processing" tasks may be reclaimed;
-    // "sending" tasks are deliberately never auto-reclaimed because the
-    // WhatsApp send outcome may be uncertain.
     const { data: claimed, error: claimError } = await db.rpc(
       "claim_jarvis_movie_delivery_task_atomic",
       {
@@ -130,14 +173,28 @@ export async function handleMovieDeliveryAction(
       }
     );
 
-    if (claimError) throw claimError;
-    if (!claimed || typeof claimed !== "object" || Array.isArray(claimed)) {
-      fail("Delivery task is not available to this Bot or is already claimed", 409);
+    if (claimError) {
+      throw claimError;
+    }
+
+    if (
+      !claimed ||
+      typeof claimed !== "object" ||
+      Array.isArray(claimed)
+    ) {
+      fail(
+        "Delivery task is unavailable, not due, or already claimed",
+        409
+      );
     }
 
     const task = claimed as Record<string, unknown>;
+
     if (task.task_id !== taskId) {
-      fail("Atomic delivery task claim returned an invalid task", 500);
+      fail(
+        "Atomic delivery task claim returned an invalid task",
+        500
+      );
     }
 
     return {
@@ -149,7 +206,12 @@ export async function handleMovieDeliveryAction(
     };
   }
 
-  const status = requiredText(body.status, "task status", 20);
+  const status = requiredText(
+    body.status,
+    "task status",
+    20
+  );
+
   if (!["sending", "sent", "failed"].includes(status)) {
     fail("Invalid delivery task status");
   }
@@ -166,8 +228,13 @@ export async function handleMovieDeliveryAction(
     .eq("worker_instance_id", identity.workerId)
     .maybeSingle();
 
-  if (taskError) throw taskError;
-  if (!task) fail("Delivery task does not belong to this worker", 403);
+  if (taskError) {
+    throw taskError;
+  }
+
+  if (!task) {
+    fail("Delivery task does not belong to this worker", 403);
+  }
 
   const { data: updated, error: updateError } = await db.rpc(
     "update_jarvis_movie_delivery_task",
@@ -179,8 +246,16 @@ export async function handleMovieDeliveryAction(
     }
   );
 
-  if (updateError) throw updateError;
-  if (updated !== true) fail("Delivery task status update was rejected", 409);
+  if (updateError) {
+    throw updateError;
+  }
 
-  return { task_id: taskId, status };
+  if (updated !== true) {
+    fail("Delivery task status update was rejected", 409);
+  }
+
+  return {
+    task_id: taskId,
+    status
+  };
 }
