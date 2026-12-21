@@ -7,19 +7,23 @@ const REFRESH_MARGIN_MS = 60_000;
 
 function getTokenExpiry(token: string): number {
   const parts = token.split(".");
+  const payloadPart = parts[1];
 
-  if (parts.length !== 3) {
+  if (parts.length !== 3 || !payloadPart) {
     throw new Error("Invalid GitHub OIDC token format");
   }
 
   try {
+    const normalizedPayload = payloadPart
+      .replace(/-/g, "+")
+      .replace(/_/g, "/")
+      .padEnd(
+        Math.ceil(payloadPart.length / 4) * 4,
+        "="
+      );
+
     const payload = JSON.parse(
-      atob(
-        parts[1]
-          .replace(/-/g, "+")
-          .replace(/_/g, "/")
-          .padEnd(Math.ceil(parts[1].length / 4) * 4, "=")
-      )
+      atob(normalizedPayload)
     ) as { exp?: number };
 
     if (
@@ -31,22 +35,30 @@ function getTokenExpiry(token: string): number {
 
     return payload.exp * 1000;
   } catch {
-    throw new Error("Could not read GitHub OIDC token expiry");
+    throw new Error(
+      "Could not read GitHub OIDC token expiry"
+    );
   }
 }
 
 async function requestNewToken(): Promise<string> {
-  const requestUrl = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
-  const requestToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  const requestUrl =
+    process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+
+  const requestToken =
+    process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
 
   if (!requestUrl || !requestToken) {
-    throw new Error("GitHub OIDC environment is unavailable");
+    throw new Error(
+      "GitHub OIDC environment is unavailable"
+    );
   }
 
   const url = new URL(requestUrl);
   url.searchParams.set("audience", "jarvis-main-bot");
 
   const response = await fetch(url, {
+    method: "GET",
     headers: {
       Authorization: `Bearer ${requestToken}`
     },
@@ -55,7 +67,9 @@ async function requestNewToken(): Promise<string> {
   });
 
   if (!response.ok) {
-    throw new Error("GitHub OIDC token request failed");
+    throw new Error(
+      "GitHub OIDC token request failed"
+    );
   }
 
   const result = await response.json() as {
@@ -69,7 +83,9 @@ async function requestNewToken(): Promise<string> {
   const expiry = getTokenExpiry(result.value);
 
   if (expiry <= Date.now() + REFRESH_MARGIN_MS) {
-    throw new Error("GitHub OIDC token expires too soon");
+    throw new Error(
+      "GitHub OIDC token expires too soon"
+    );
   }
 
   cachedToken = result.value;
