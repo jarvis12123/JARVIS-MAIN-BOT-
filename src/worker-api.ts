@@ -123,6 +123,8 @@ export async function workerApi<T = unknown>(
 
   const token = await getGitHubOidcToken();
 
+  const timeoutMs = action === "cinesubz_download" ? 120_000 : 30_000;
+
   const response = await fetch(config.workerApiUrl, {
     method: "POST",
     headers: {
@@ -134,7 +136,7 @@ export async function workerApi<T = unknown>(
       ...payload,
       action
     }),
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(timeoutMs),
     cache: "no-store"
   });
 
