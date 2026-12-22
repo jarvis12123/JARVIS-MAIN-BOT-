@@ -864,8 +864,8 @@ async function releaseWorker(
 ) {
   const finalStatus = body.final_status === "error" ? "error" : "idle";
 
-  await verifyLease(db, run, identity, true);
-
+  // The request-level verification RPC has already checked lease owner and
+  // active run atomically, allowing an expired lease only for release.
   const { data: released, error } = await db.rpc(
     "jarvis_release_bot_worker_lease",
     {
@@ -1010,12 +1010,26 @@ async function cinesubzRequest(
         Accept: "application/json",
         "Cache-Control": "no-store"
       },
-      signal: AbortSignal.timeout(25_000),
+      // Allow slower CineSubz download-link generation while staying below
+      // the Main Bot's 120-second action deadline.
+      signal: AbortSignal.timeout(action === "cinesubz_download" ? 110_000 : 25_000),
       cache: "no-store",
       redirect: "error"
     });
-  } catch {
-    throw new ApiError("CineSubz API request failed", 502);
+  } catch (error) {
+    // Never log API keys, query strings, signed URLs, or response bodies.
+    const reason = error instanceof Error ? error.name : "UnknownError";
+    console.error("[CineSubz] upstream request failed", {
+      action,
+      reason,
+      host: endpoint.host
+    });
+    throw new ApiError(
+      reason === "TimeoutError"
+        ? "CineSubz API request timed out"
+        : "CineSubz API request failed",
+      502
+    );
   }
 
   if (!response.ok) {
@@ -1135,12 +1149,9 @@ Deno.serve(async (req: Request) => {
   if (req.method !== "POST") return failure("Method not allowed", 405);
 
   try {
+    // Verify the caller before reading the request body.
     const identity = await verifyGitHubIdentity(req);
-    const db = getSupabaseClient();
-    const { repo, bot } = await verifyRepository(db, identity);
-    const run = await verifyRun(db, identity, repo);
     const body = await readRequestBody(req);
-
     const action = requiredString(body.action, "action", 400) as ApiAction;
     const allowedActions: ApiAction[] = [
       "heartbeat",
@@ -1161,9 +1172,39 @@ Deno.serve(async (req: Request) => {
       throw new ApiError("Unknown worker action", 400);
     }
 
-    if (action !== "release") {
-      await verifyLease(db, run, identity, false);
+    // One database round trip validates the verified repository, Bot, exact
+    // GitHub run, current lease owner, active run and lease expiry.
+    const db = getSupabaseClient();
+    const { data: verified, error: verificationError } = await db.rpc(
+      "verify_jarvis_worker_request",
+      {
+        p_repository_id: identity.repositoryId,
+        p_owner_id: identity.ownerId,
+        p_repository: identity.repository,
+        p_repository_owner: identity.repositoryOwner,
+        p_ref: identity.ref,
+        p_workflow_ref: identity.workflowRef,
+        p_sha: identity.sha,
+        p_run_id: identity.runId,
+        p_run_attempt: identity.runAttempt,
+        p_worker_id: identity.workerId,
+        p_allow_expired_lease: action === "release"
+      }
+    );
+
+    if (verificationError) throw verificationError;
+    if (
+      !isObject(verified) ||
+      !isObject(verified.repo) ||
+      !isObject(verified.bot) ||
+      !isObject(verified.run)
+    ) {
+      throw new ApiError("Worker authorization was rejected", 403);
     }
+
+    const repo = verified.repo as unknown as VerifiedRepository;
+    const bot = verified.bot as unknown as VerifiedBot;
+    const run = verified.run as unknown as VerifiedRun;
 
     if (action === "heartbeat") {
       return success(await handleHeartbeat(db, identity, bot));
